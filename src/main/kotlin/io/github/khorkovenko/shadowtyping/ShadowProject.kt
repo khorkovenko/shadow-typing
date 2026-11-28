@@ -19,7 +19,6 @@ import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.util.text.StringUtil
-import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.util.Alarm
@@ -44,6 +43,13 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
 
         /** URLs of files added by hand, even if their extension is not in the list. */
         @JvmField var included: MutableList<String> = ArrayList()
+
+        /** File types left out, as lower-case extensions ("xml", "md"); [NO_EXTENSION] for files without one. */
+        @JvmField var ignoredTypes: MutableList<String> = ArrayList()
+
+        /** The file last typed in, and where the caret was in its shadow copy: for "Continue Where I Stopped". */
+        @JvmField var lastFile: String = ""
+        @JvmField var lastOffset: Int = 0
     }
 
     /** How far a file is retyped; [done] when the shadow copy is exactly the original. */
@@ -55,6 +61,16 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
     val statuses = ConcurrentHashMap<String, Status>()
 
     private val refreshAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    /** Called on the UI thread when Shadow Typing is turned on or off or the marks change. */
+    fun addListener(listener: () -> Unit) {
+        listeners += listener
+    }
+
+    fun removeListener(listener: () -> Unit) {
+        listeners -= listener
+    }
 
     override fun getState(): Data = data
     override fun loadState(state: Data) {
@@ -68,8 +84,8 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
         set(value) {
             if (data.enabled == value) return
             data.enabled = value
+            if (!value) ApplicationManager.getApplication().invokeLater({ if (!project.isDisposed) ShadowFiles.closeAll(project) }, ModalityState.nonModal())
             rescan()
-            reopenEditors()
         }
 
     // ---- which files take part ------------------------------------------------------------------------------------
@@ -88,12 +104,42 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
     /** True for files of the project itself (not libraries, not excluded folders) that Shadow Typing covers. */
     fun eligible(file: VirtualFile): Boolean {
         if (file.isDirectory || !file.isValid || !file.isInLocalFileSystem) return false
+        // IDE settings files are not code to learn
+        if ("/.idea/" in file.path) return false
         val inProject = ReadAction.compute<Boolean, RuntimeException> {
             val index = ProjectFileIndex.getInstance(project)
             !project.isDisposed && index.isInContent(file) && !index.isInLibrary(file) && !index.isExcluded(file)
         }
         if (!inProject) return false
-        return rule(file) ?: (file.extension?.lowercase() in ShadowSettings.getInstance().extensionSet)
+        val rule = rule(file)
+        if (rule == false || (rule == null && typeOf(file) in data.ignoredTypes)) return false
+        // Every text file of the project; images, archives and other binary files have nothing to type
+        return !file.fileType.isBinary && file.length <= MAX_FILE_SIZE
+    }
+
+    /** The type of [file] as the ignore list knows it: its extension, or [NO_EXTENSION]. */
+    fun typeOf(file: VirtualFile): String = file.extension?.lowercase()?.takeIf { it.isNotEmpty() } ?: NO_EXTENSION
+
+    val ignoredTypes: Set<String> get() = data.ignoredTypes.toSet()
+
+    fun setIgnoredTypes(types: Collection<String>) {
+        data.ignoredTypes = types.sorted().toMutableList()
+        rescan()
+    }
+
+    /** Every text file type of the project with how many files have it (ignored ones included), for the dialog. */
+    fun typesInProject(): Map<String, Int> {
+        val counts = HashMap<String, Int>()
+        ReadAction.run<RuntimeException> {
+            val index = ProjectFileIndex.getInstance(project)
+            index.iterateContent { f ->
+                if (!f.isDirectory && "/.idea/" !in f.path && !index.isExcluded(f) && !f.fileType.isBinary) {
+                    counts.merge(typeOf(f), 1, Int::plus)
+                }
+                true
+            }
+        }
+        return counts
     }
 
     /** Whether a selected file or folder is currently part of Shadow Typing, for the menu. */
@@ -113,31 +159,76 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
         for (f in files) {
             val url = f.url
             data.excluded.removeAll { it == url || it.startsWith("$url/") }
-            // A folder comes back with its usual files; a file is added even if its extension is not in the list
-            if (!f.isDirectory && rule(f) != true && !eligible(f) && url !in data.included) data.included += url
+            // A file inside an excluded folder can be added back on its own
+            if (!f.isDirectory && !eligible(f) && url !in data.included) data.included += url
         }
         changed()
     }
 
     private fun changed() {
         rescan()
-        reopenEditors()
     }
 
     // ---- shadow copies --------------------------------------------------------------------------------------------
+
+    /** The folder with this project's shadow copies. */
+    fun storageFolder(): Path = projectFolder()
+
+    /** Notes where the project lives, so its copies can be removed once it is no longer on disk. */
+    fun rememberLocation() {
+        val base = project.basePath ?: return
+        try {
+            val folder = projectFolder()
+            Files.createDirectories(folder)
+            Files.writeString(folder.resolve(LOCATION_FILE), base)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Removes copies whose original file no longer exists (deleted or renamed). */
+    private fun removeCopiesOfMissingFiles(roots: List<VirtualFile>) {
+        val folder = projectFolder()
+        if (!Files.isDirectory(folder)) return
+        val byName = roots.groupBy { it.name }
+        Files.list(folder).use { tops ->
+            for (top in tops.toList()) {
+                if (!Files.isDirectory(top)) continue
+                val candidates = byName[top.fileName.toString()] ?: continue
+                Files.walk(top).use { files ->
+                    files.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(SUFFIX) }.toList().forEach { copy ->
+                        val relative = top.relativize(copy).toString().replace('\\', '/').removeSuffix(SUFFIX)
+                        val exists = candidates.any { root -> Files.exists(Path.of(root.path).resolve(relative)) }
+                        if (!exists) Files.deleteIfExists(copy)
+                    }
+                }
+            }
+        }
+    }
 
     private fun projectFolder(): Path {
         val name = project.name.replace(Regex("[^A-Za-z0-9._-]+"), "_")
         return ShadowSettings.getInstance().storageRoot.resolve("$name-${project.locationHash}")
     }
 
-    /** Where the shadow copy of [file] lives: `<storage>/<project>/<content root>/<path>.shadow.txt`. */
+    /**
+     * The outermost content root holding [file]: the folder of the whole project (`easy-snippets`), not the folder of a
+     * source set inside it (`src/main`), which Gradle projects also register as a content root.
+     */
+    fun topRoot(file: VirtualFile): VirtualFile? = ReadAction.compute<VirtualFile?, RuntimeException> {
+        val index = ProjectFileIndex.getInstance(project)
+        var root = index.getContentRootForFile(file) ?: return@compute null
+        while (true) {
+            val up = root.parent?.let { index.getContentRootForFile(it) } ?: break
+            root = up
+        }
+        root
+    }
+
+    /** Where the shadow copy of [file] lives: `<storage>/<project>/<project folder>/<path>.shadow.txt`. */
     fun shadowPath(file: VirtualFile): Path? {
-        val root = ReadAction.compute<VirtualFile?, RuntimeException> {
-            ProjectFileIndex.getInstance(project).getContentRootForFile(file)
-        } ?: return null
+        val root = topRoot(file) ?: return null
         val relative = VfsUtilCore.getRelativePath(file, root) ?: return null
-        return projectFolder().resolve(root.name).resolve("$relative.shadow.txt")
+        return projectFolder().resolve(root.name).resolve(relative + SUFFIX)
     }
 
     /** The text to retype, with `\n` line breaks. */
@@ -153,31 +244,53 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
         return if (Files.isRegularFile(path)) StringUtil.convertLineSeparators(Files.readString(path)) else ""
     }
 
-    /**
-     * The shadow copy of [file] as a file the IDE can open, created when missing. When the original changed since,
-     * the copy is cut back to the part that still matches.
-     */
-    fun shadowFile(file: VirtualFile, target: String): VirtualFile? {
-        val path = shadowPath(file) ?: return null
-        Files.createDirectories(path.parent)
-        val typed = if (Files.isRegularFile(path)) StringUtil.convertLineSeparators(Files.readString(path)) else null
-        val kept = when {
-            typed == null -> ""
-            target.startsWith(typed) -> null
-            else -> typed.substring(0, StringUtil.commonPrefixLength(typed, target))
+    /** Removes everything typed in the copies of [files]; open shadow tabs start again. */
+    fun clear(files: List<VirtualFile>) {
+        for (f in files) {
+            shadowPath(f)?.let { Files.deleteIfExists(it) }
+            statuses.remove(f.url)
         }
-        if (kept != null) Files.writeString(path, kept)
-        return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
+        ShadowFiles.restart(project, files)
+        rescan()
     }
 
-    fun status(typed: Int, target: String, done: Boolean): Status =
-        Status(if (target.isEmpty()) 100 else (typed * 100L / target.length).toInt().coerceIn(0, 100), done)
+    /** Called at every key typed in a shadow copy. */
+    fun rememberPlace(file: VirtualFile, offset: Int) {
+        data.lastFile = file.url
+        data.lastOffset = offset
+    }
+
+    /** The file last typed in and the caret's place in its copy, when that file is still there and still counted. */
+    fun lastPlace(): Pair<VirtualFile, Int>? {
+        if (data.lastFile.isEmpty()) return null
+        val file = com.intellij.openapi.vfs.VirtualFileManager.getInstance().findFileByUrl(data.lastFile) ?: return null
+        return if (file.isValid && !file.isDirectory) file to data.lastOffset else null
+    }
+
+    /** Opens the shadow copy last typed in, with the caret where typing stopped. False when there is none. */
+    fun continueTyping(): Boolean {
+        val (file, offset) = lastPlace() ?: return false
+        ShadowFiles.open(project, file, offset)
+        return true
+    }
+
+    /** After every copy on disk was deleted: this project starts from nothing. */
+    private fun forgetEverything() {
+        data.lastFile = ""
+        data.lastOffset = 0
+        statuses.clear()
+        ShadowFiles.restart(project, ShadowFiles.openCopies(project).map { it.first })
+        rememberLocation()
+        rescan()
+    }
+
+    /** Opens the shadow copy of [file] in its own tab. */
+    fun openShadow(file: VirtualFile) = ShadowFiles.open(project, file)
 
     private fun computeStatus(file: VirtualFile): Status {
         val target = targetText(file)
-        val typed = readShadow(file)
-        val common = StringUtil.commonPrefixLength(typed, target)
-        return status(common, target, typed == target)
+        val result = ShadowDiff.compare(readShadow(file), target)
+        return Status(result.percent, result.done)
     }
 
     /** Called while typing: updates the mark of [file] in the Project view a moment later. */
@@ -197,6 +310,13 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Shadow Typing: scanning the project", true) {
             override fun run(indicator: ProgressIndicator) {
                 val files = ArrayList<VirtualFile>()
+                val roots = ReadAction.compute<List<VirtualFile>, RuntimeException> {
+                    com.intellij.openapi.roots.ProjectRootManager.getInstance(project).contentRoots.mapNotNull { topRoot(it) }.distinct()
+                }
+                try {
+                    removeCopiesOfMissingFiles(roots)
+                } catch (_: Exception) {
+                }
                 ReadAction.run<RuntimeException> {
                     ProjectFileIndex.getInstance(project).iterateContent { f ->
                         indicator.checkCanceled()
@@ -224,25 +344,69 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
 
     private fun scheduleViewRefresh() {
         refreshAlarm.cancelAllRequests()
-        refreshAlarm.addRequest({ if (!project.isDisposed) ProjectView.getInstance(project).refresh() }, 300)
-    }
-
-    /** Open files switch between the shadow editor and the usual one when Shadow Typing is turned on or off. */
-    private fun reopenEditors() {
-        ApplicationManager.getApplication().invokeLater({
-            if (project.isDisposed) return@invokeLater
-            val manager = FileEditorManager.getInstance(project)
-            val files = manager.openFiles.filter { f ->
-                val hasShadow = manager.getAllEditors(f).any { it is ShadowFileEditor }
-                hasShadow != (data.enabled && eligible(f))
+        refreshAlarm.addRequest({
+            if (!project.isDisposed) {
+                ProjectView.getInstance(project).refresh()
+                listeners.forEach { it() }
             }
-            val selected = manager.selectedFiles.firstOrNull()
-            files.forEach { manager.closeFile(it) }
-            files.forEach { manager.openFile(it, it == selected) }
-        }, ModalityState.nonModal())
+        }, 300)
     }
 
     companion object {
+        const val NO_EXTENSION = "(no extension)"
+        private const val SUFFIX = ".shadow.txt"
+        private const val LOCATION_FILE = "project-location.txt"
+
+        /** Removes the copies of projects that are no longer on disk (their folder was deleted or moved). */
+        /**
+         * Deletes every shadow copy of every project. Only the plugin's own files are deleted (the storage folder may
+         * be one the user chose, with other things in it), then the folders left empty.
+         */
+        fun deleteAllCopies() {
+            val root = ShadowSettings.getInstance().storageRoot
+            if (Files.isDirectory(root)) {
+                try {
+                    val all = Files.walk(root).use { it.sorted(Comparator.reverseOrder()).toList() }
+                    for (path in all) {
+                        val name = path.fileName?.toString() ?: continue
+                        try {
+                            if (Files.isDirectory(path)) {
+                                if (path != root && Files.list(path).use { !it.findAny().isPresent }) Files.delete(path)
+                            } else if (name.endsWith(".shadow.txt") || name == "project-location.txt") Files.delete(path)
+                        } catch (_: Exception) {
+                            // In use: stays until next time
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            for (project in com.intellij.openapi.project.ProjectManager.getInstance().openProjects) {
+                if (!project.isDisposed) getInstance(project).forgetEverything()
+            }
+        }
+
+        fun removeCopiesOfMissingProjects() {
+            val root = ShadowSettings.getInstance().storageRoot
+            if (!Files.isDirectory(root)) return
+            try {
+                Files.list(root).use { folders ->
+                    for (folder in folders.toList()) {
+                        val location = folder.resolve(LOCATION_FILE)
+                        if (!Files.isRegularFile(location)) continue
+                        val projectPath = Files.readString(location).trim()
+                        if (projectPath.isNotEmpty() && !Files.exists(Path.of(projectPath))) {
+                            com.intellij.openapi.util.io.NioFiles.deleteRecursively(folder)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Tried again at the next start
+            }
+        }
+
+        /** Bigger files are left out: retyping them is not the point, and they would slow the scan. */
+        const val MAX_FILE_SIZE = 1_000_000L
+
         fun getInstance(project: Project): ShadowProject = project.service()
     }
 }

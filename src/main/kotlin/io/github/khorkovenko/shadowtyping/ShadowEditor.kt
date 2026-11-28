@@ -1,237 +1,774 @@
 package io.github.khorkovenko.shadowtyping
 
-import com.intellij.codeInsight.hint.HintManager
+import com.intellij.codeInsight.inline.completion.InlineCompletion
+import com.intellij.codeInsight.lookup.LookupManager
+import com.intellij.codeInsight.lookup.LookupManagerListener
+import com.intellij.lang.LanguageParserDefinitions
 import com.intellij.openapi.Disposable
-import com.intellij.openapi.command.WriteCommandAction
-import com.intellij.openapi.command.undo.UndoUtil
-import com.intellij.openapi.editor.Editor
-import com.intellij.openapi.editor.EditorCustomElementRenderer
-import com.intellij.openapi.editor.EditorFactory
-import com.intellij.openapi.editor.Inlay
-import com.intellij.openapi.editor.ScrollType
-import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.highlighter.EditorHighlighter
 import com.intellij.openapi.editor.highlighter.EditorHighlighterFactory
+import com.intellij.openapi.util.TextRange
+import com.intellij.psi.tree.IElementType
+import java.awt.Color
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.command.CommandEvent
+import com.intellij.openapi.command.CommandListener
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.command.undo.UndoManager
+import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.Inlay
+import com.intellij.openapi.editor.InlayModel
+import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.editor.colors.ColorKey
+import com.intellij.openapi.editor.colors.EditorColorsListener
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
+import java.awt.BorderLayout
+import javax.swing.JPanel
+import javax.swing.Timer
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.colors.EditorFontType
+import com.intellij.openapi.editor.event.DocumentEvent
+import com.intellij.openapi.editor.ScrollType
+import com.intellij.openapi.editor.event.EditorFactoryEvent
+import com.intellij.openapi.editor.event.EditorFactoryListener
+import com.intellij.openapi.editor.event.DocumentListener
+import com.intellij.openapi.editor.markup.CustomHighlighterRenderer
+import com.intellij.openapi.editor.markup.HighlighterLayer
+import com.intellij.openapi.editor.markup.HighlighterTargetArea
+import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.fileEditor.FileEditor
-import com.intellij.openapi.fileEditor.FileEditorLocation
-import com.intellij.openapi.fileEditor.FileEditorPolicy
-import com.intellij.openapi.fileEditor.FileEditorProvider
-import com.intellij.openapi.fileEditor.FileEditorState
+import com.intellij.openapi.fileTypes.PlainTextFileType
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.TextEditor
+import com.intellij.openapi.fileEditor.impl.EditorTabTitleProvider
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
-import com.intellij.openapi.util.UserDataHolderBase
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.testFramework.LightVirtualFile
 import com.intellij.ui.Gray
 import com.intellij.ui.JBColor
+import com.intellij.util.Alarm
 import java.awt.Font
 import java.awt.Graphics
-import java.awt.Rectangle
-import java.beans.PropertyChangeListener
-import javax.swing.JComponent
+import java.awt.Point
+import java.nio.file.Files
+import java.nio.file.Path
 
-/** While Shadow Typing is on, project files open in a "Shadow" tab first; the usual "Text" tab is beside it. */
-class ShadowEditorProvider : FileEditorProvider, DumbAware {
-    override fun accept(project: Project, file: VirtualFile): Boolean {
-        val shadow = ShadowProject.getInstance(project)
-        return shadow.enabled && shadow.eligible(file)
+/**
+ * Shadow copies as editor tabs. A copy is an in-memory file of the same type as the original and linked to it, so it
+ * opens in the IDE's normal editor: highlighting, completion, auto-brackets and shortcuts all work as in the original.
+ * What is typed is saved to the copy on disk (outside the project).
+ */
+object ShadowFiles {
+    /** On a shadow copy: the original file it copies. */
+    private val ORIGINAL = Key.create<VirtualFile>("ShadowTyping.original")
+    private val PATH = Key.create<Path>("ShadowTyping.path")
+
+    fun originalOf(file: VirtualFile?): VirtualFile? = file?.getUserData(ORIGINAL)
+
+    /** Opens the shadow copy of [original], reusing its tab when it is open already. */
+    fun open(project: Project, original: VirtualFile, caret: Int? = null) {
+        val manager = FileEditorManager.getInstance(project)
+        val copy = manager.openFiles.firstOrNull { originalOf(it) == original } ?: create(project, original) ?: return
+        manager.openFile(copy, true).filterIsInstance<TextEditor>().forEach {
+            attach(project, original, copy, it)
+            // "Continue Where I Stopped": the caret goes back to where typing stopped
+            if (caret != null) {
+                it.editor.caretModel.moveToOffset(caret.coerceIn(0, it.editor.document.textLength))
+                it.editor.scrollingModel.scrollToCaret(ScrollType.CENTER)
+            }
+        }
     }
 
-    override fun acceptRequiresReadAction(): Boolean = false
+    /** All open shadow copies of [project], as original to copy. */
+    fun openCopies(project: Project): List<Pair<VirtualFile, VirtualFile>> =
+        FileEditorManager.getInstance(project).openFiles.mapNotNull { copy -> originalOf(copy)?.let { it to copy } }
 
-    override fun createEditor(project: Project, file: VirtualFile): FileEditor = ShadowFileEditor(project, file)
-
-    override fun getEditorTypeId(): String = "shadow-typing"
-
-    override fun getPolicy(): FileEditorPolicy = FileEditorPolicy.PLACE_BEFORE_DEFAULT_EDITOR
-}
-
-/** The "Shadow" tab of a project file: an editor on its shadow copy, with the rest of the original drawn faintly. */
-class ShadowFileEditor(project: Project, private val original: VirtualFile) : UserDataHolderBase(), FileEditor {
-
-    private val shadow = ShadowProject.getInstance(project)
-    private val target = shadow.targetText(original)
-    private val copy: VirtualFile = shadow.shadowFile(original, target)
-        ?: error("No shadow copy can be made for ${original.path}")
-    private val editor: EditorEx
-    private val session: ShadowSession
-
-    init {
-        val document = FileDocumentManager.getInstance().getDocument(copy) ?: error("Cannot read ${copy.path}")
-        editor = EditorFactory.getInstance().createEditor(document, project) as EditorEx
-        // The typed part is coloured like the original; no completion, intentions or inspections run here
-        editor.highlighter = EditorHighlighterFactory.getInstance().createEditorHighlighter(project, original)
-        editor.settings.apply {
-            isLineNumbersShown = true
-            isFoldingOutlineShown = false
-            isLineMarkerAreaShown = false
-            isAutoCodeFoldingEnabled = false
-            isCaretRowShown = true
-            additionalLinesCount = 3
+    private fun create(project: Project, original: VirtualFile): VirtualFile? {
+        val shadow = ShadowProject.getInstance(project)
+        val path = shadow.shadowPath(original) ?: return null
+        val saved = if (Files.isRegularFile(path)) StringUtil.convertLineSeparators(Files.readString(path)) else null
+        // A copy has as many lines as the original, all empty; the package and import lines are filled in when that
+        // option is on
+        val target = shadow.targetText(original)
+        val text = saved?.let { ShadowSession.pad(it, target) } ?: ShadowSession.skeleton(target, ShadowSettings.getInstance().state.prefillImports)
+        return LightVirtualFile(original.name, original.fileType, text).apply {
+            originalFile = original // lets the IDE resolve names and complete code as in the original
+            isWritable = true
+            putUserData(ORIGINAL, original)
+            putUserData(PATH, path)
         }
-        UndoUtil.disableUndoFor(document)
-        // Only this plugin writes into the copy: paste, cut, delete and completion can't change it
-        document.setReadOnly(true)
-        session = ShadowSession(project, shadow, original, target, editor)
+    }
+
+    private fun attach(project: Project, original: VirtualFile, copy: VirtualFile, textEditor: TextEditor) {
+        val editor = textEditor.editor
+        if (ShadowSession.of(editor) != null) return
+        val path = copy.getUserData(PATH) ?: return
+        val session = ShadowSession(project, original, editor, path)
         editor.putUserData(ShadowSession.KEY, session)
-        Disposer.register(this, session)
+        Disposer.register(textEditor, session)
         session.start()
     }
 
-    override fun getComponent(): JComponent = editor.component
-    override fun getPreferredFocusedComponent(): JComponent = editor.contentComponent
-    override fun getName(): String = "Shadow"
-    override fun setState(state: FileEditorState) {}
-    override fun isModified(): Boolean = false
-    override fun isValid(): Boolean = original.isValid && copy.isValid
-    override fun addPropertyChangeListener(listener: PropertyChangeListener) {}
-    override fun removePropertyChangeListener(listener: PropertyChangeListener) {}
-    override fun getCurrentLocation(): FileEditorLocation? = null
-    override fun getFile(): VirtualFile = original
+    /** Gives the open copies of [originals] a fresh start (after Clear). */
+    fun restart(project: Project, originals: Collection<VirtualFile>) {
+        val prefill = ShadowSettings.getInstance().state.prefillImports
+        val shadow = ShadowProject.getInstance(project)
+        for ((original, copy) in openCopies(project)) {
+            if (original !in originals) continue
+            val document = FileDocumentManager.getInstance().getDocument(copy) ?: continue
+            val text = ShadowSession.skeleton(shadow.targetText(original), prefill)
+            WriteCommandAction.runWriteCommandAction(project, "Clear Shadow Copy", null, { document.setText(text) })
+        }
+    }
 
-    override fun dispose() {
-        FileDocumentManager.getInstance().saveDocument(editor.document)
-        EditorFactory.getInstance().releaseEditor(editor)
+    /** Turning Fill In Imports on: in open copies, the package and import lines that are still empty are filled in. */
+    fun fillImports(project: Project) {
+        val shadow = ShadowProject.getInstance(project)
+        for ((original, copy) in openCopies(project)) {
+            val document = FileDocumentManager.getInstance().getDocument(copy) ?: continue
+            val header = ShadowSession.header(shadow.targetText(original)).split('\n')
+            val lines = document.text.split('\n').toMutableList()
+            var changed = false
+            for (i in header.indices) {
+                if (i < lines.size && lines[i].isBlank() && header[i].isNotBlank()) {
+                    lines[i] = header[i]
+                    changed = true
+                }
+            }
+            if (changed) WriteCommandAction.runWriteCommandAction(project, "Fill In Imports", null, { document.setText(lines.joinToString("\n")) })
+        }
+    }
+
+    /** Closes every shadow tab (when Shadow Typing is turned off). */
+    fun closeAll(project: Project) {
+        val manager = FileEditorManager.getInstance(project)
+        openCopies(project).forEach { (_, copy) -> manager.closeFile(copy) }
     }
 }
 
 /**
- * The typing rules of one shadow editor. The copy is always the beginning of the original: a key is accepted only when
- * it is the next character of the original, anything else does nothing.
+ * Shadow tabs open with nothing folded: the IDE would otherwise fold the import lines that were filled in, by its
+ * "fold imports" setting. Runs when the editor is created, before the IDE applies its first folding.
+ */
+class ShadowFoldingOff : EditorFactoryListener {
+    override fun editorCreated(event: EditorFactoryEvent) {
+        val file = FileDocumentManager.getInstance().getFile(event.editor.document)
+        if (ShadowFiles.originalOf(file) != null) event.editor.settings.isAutoCodeFoldingEnabled = false
+    }
+}
+
+/** Shadow tabs are titled "Name.kt · shadow", so they can't be mixed up with the original. */
+class ShadowTabTitleProvider : EditorTabTitleProvider, DumbAware {
+    override fun getEditorTabTitle(project: Project, file: VirtualFile): String? =
+        if (ShadowFiles.originalOf(file) != null) "${file.name} · shadow" else null
+}
+
+/**
+ * One open shadow copy. The editor is the IDE's normal editor and nothing is put into it: the copy has as many lines as
+ * the original, all empty to begin with, and any of them can be typed in any order. What is still missing on a line is
+ * painted faintly after its text, like inline completion that can't be accepted; it takes no room, so the caret, the
+ * mouse and the keys behave as if it wasn't there. Mistakes are marked in red.
  */
 class ShadowSession(
     private val project: Project,
-    private val shadow: ShadowProject,
     private val original: VirtualFile,
-    private val target: String,
-    private val editor: EditorEx,
+    private val editor: Editor,
+    private val path: Path,
 ) : Disposable {
 
-    private val ghosts = ArrayList<Inlay<*>>()
-    private val document get() = editor.document
-    private val typed: Int get() = document.textLength
-    private val settings get() = ShadowSettings.getInstance()
+    private val shadow = ShadowProject.getInstance(project)
+    private val target = shadow.targetText(original)
+    private val lines = target.split('\n')
 
-    val done: Boolean get() = typed >= target.length
+    /** Saves the copy to disk a moment after the last change, off the UI thread. */
+    private val saveAlarm = Alarm(Alarm.ThreadToUse.POOLED_THREAD, this)
+    private val marks = ArrayList<RangeHighlighter>()
+    private var painter: RangeHighlighter? = null
+    private var generation = 0
+
+    /** Set when a change added or removed lines; put right at the end of the same command by [keepLines]. */
+    private var linesChanged = false
+    private var changeEnd = 0
+    private var fixing = false
 
     fun start() {
-        if (typed == 0 && settings.state.prefillImports) append(header(target))
-        if (settings.state.autoIndent) skipIndent()
-        changed(save = false)
-    }
-
-    private fun expected(): Char? = if (typed < target.length) target[typed] else null
-
-    /** A typed character: added when it is the next one of the original, otherwise ignored. */
-    fun type(c: Char) {
-        if (expected() != c) return
-        append(c.toString())
-        changed(save = false)
-    }
-
-    /** Enter: accepted when the original has a line break here; the next line's indentation follows. */
-    fun enter() {
-        if (expected() != '\n') return
-        append("\n")
-        if (settings.state.autoIndent) skipIndent()
-        changed(save = true)
-    }
-
-    /** Tab: types the spaces or tabs the original has here. */
-    fun tab() {
-        var end = typed
-        while (end < target.length && (target[end] == ' ' || target[end] == '\t')) end++
-        if (end == typed) return
-        append(target.substring(typed, end))
-        changed(save = false)
-    }
-
-    /** Backspace: takes back the last character, or a whole indentation that was typed for you. */
-    fun backspace() {
-        if (typed == 0) return
-        val text = document.charsSequence
-        var from = typed - 1
-        if (settings.state.autoIndent) {
-            val lineStart = text.lastIndexOf('\n', typed - 1) + 1
-            val indentOnly = (lineStart until typed).all { text[it] == ' ' || text[it] == '\t' }
-            // Remove the indentation together with the line break before it
-            if (indentOnly && lineStart > 0) from = lineStart - 1
-        }
-        write { document.deleteString(from, typed) }
-        changed(save = false)
-    }
-
-    private fun skipIndent() {
-        var end = typed
-        while (end < target.length && (target[end] == ' ' || target[end] == '\t')) end++
-        if (end > typed) append(target.substring(typed, end))
-    }
-
-    private fun append(text: String) {
-        if (text.isEmpty()) return
-        write { document.insertString(document.textLength, text) }
-    }
-
-    private fun write(change: () -> Unit) {
-        WriteCommandAction.runWriteCommandAction(project, "Shadow Typing", null, {
-            document.setReadOnly(false)
-            try {
-                change()
-            } finally {
-                document.setReadOnly(true)
+        editor.document.addDocumentListener(object : DocumentListener {
+            override fun documentChanged(event: DocumentEvent) {
+                if (!fixing) {
+                    changeEnd = event.offset + event.newLength
+                    if (breaks(event.oldFragment) != breaks(event.newFragment)) linesChanged = true
+                }
+                scheduleSave()
+                // Mark at once, so a typed character never shows unmarked first; and once more after the change is
+                // finished, when the editor has settled
+                if (!editor.isDisposed) refresh()
+                val wanted = ++generation
+                ApplicationManager.getApplication().invokeLater({ if (wanted == generation && !editor.isDisposed) refresh() }, ModalityState.any())
+            }
+        }, this)
+        // Inside the command that changed the lines, so that one Undo takes back both
+        ApplicationManager.getApplication().messageBus.connect(this).subscribe(CommandListener.TOPIC, object : CommandListener {
+            override fun beforeCommandFinished(event: CommandEvent) = keepLines()
+        })
+        // Whatever opens a suggestion popup in this tab (completion, the IDE's "Commands", postfix templates): it is
+        // closed before it shows anything
+        ApplicationManager.getApplication().messageBus.connect(this).subscribe(EditorColorsManager.TOPIC, EditorColorsListener {
+            ApplicationManager.getApplication().invokeLater({ coloursChanged() }, ModalityState.any())
+        })
+        project.messageBus.connect(this).subscribe(LookupManagerListener.TOPIC, LookupManagerListener { _, lookup ->
+            if (lookup != null && (lookup.topLevelEditor === editor || lookup.editor === editor)) {
+                ApplicationManager.getApplication().invokeLater({
+                    val manager = LookupManager.getInstance(project)
+                    if (!project.isDisposed && manager.activeLookup === lookup) manager.hideActiveLookup()
+                }, ModalityState.any())
             }
         })
-    }
-
-    private fun changed(save: Boolean) {
-        editor.caretModel.moveToOffset(typed)
-        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
-        drawGhosts()
-        val finished = done
-        shadow.update(original, shadow.status(typed, target, finished))
-        if (save || finished) FileDocumentManager.getInstance().saveDocument(document)
-        if (finished && target.isNotEmpty()) {
-            HintManager.getInstance().showInformationHint(editor, "Done: ${original.name} is fully retyped")
-        }
-    }
-
-    // ---- the faint rest of the original ---------------------------------------------------------------------------
-
-    private fun drawGhosts() {
-        ghosts.forEach(Disposer::dispose)
-        ghosts.clear()
-        if (done) return
-        val rest = target.substring(typed)
-        val lineBreak = rest.indexOf('\n')
-        val firstLine = if (lineBreak < 0) rest else rest.substring(0, lineBreak)
-        val tabSize = editor.settings.getTabSize(project)
+        // Hints the IDE puts into the text (parameter names, types, usages) are taken out again: nothing but what is
+        // typed belongs in this tab
         val inlays = editor.inlayModel
-        if (firstLine.isNotEmpty()) {
-            inlays.addInlineElement(typed, true, InlineGhost(editor, expandTabs(firstLine, tabSize)))?.let(ghosts::add)
+        fun drop(inlay: Inlay<*>) = ApplicationManager.getApplication().invokeLater({ if (inlay.isValid) Disposer.dispose(inlay) }, ModalityState.any())
+        inlays.addListener(object : InlayModel.Listener {
+            override fun onAdded(inlay: Inlay<*>) = drop(inlay)
+        }, this)
+        val length = editor.document.textLength
+        (inlays.getInlineElementsInRange(0, length) + inlays.getBlockElementsInRange(0, length) + inlays.getAfterLineEndElementsInRange(0, length)).forEach(::drop)
+        unfold()
+        installStats()
+        // No grey full-line (AI) completion here: it would be drawn over the shadow of the original
+        try {
+            InlineCompletion.remove(editor)
+        } catch (_: Throwable) {
+            // Not in this IDE version: nothing to turn off
         }
-        if (lineBreak >= 0) {
-            val lines = rest.substring(lineBreak + 1).split('\n').map { expandTabs(it, tabSize) }
-            inlays.addBlockElement(typed, true, false, 0, BlockGhost(editor, lines))?.let(ghosts::add)
+        // Opened: the caret on the first line that is not finished
+        val document = editor.document
+        val count = document.lineCount.coerceAtLeast(1)
+        val first = (0 until minOf(count, lines.size)).firstOrNull {
+            document.charsSequence.subSequence(document.getLineStartOffset(it), document.getLineEndOffset(it)).toString() != lines[it]
+        }
+        if (first != null) {
+            editor.caretModel.moveToOffset(document.getLineEndOffset(first))
+            editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+        }
+        refresh()
+        // The IDE may build its folding a moment later: unfold once more then
+        Alarm(Alarm.ThreadToUse.SWING_THREAD, this).addRequest({
+            if (!editor.isDisposed) {
+                unfold()
+                refresh()
+            }
+        }, 1500)
+    }
+
+    /**
+     * On a line with nothing typed yet (or only part of its indent): fills in the indent of the original line and puts
+     * the caret at the first shadowed symbol. False when the line is not like that, and the key does its usual job.
+     */
+    fun jumpToShadow(): Boolean {
+        val carets = editor.caretModel
+        if (carets.caretCount != 1 || editor.selectionModel.hasSelection()) return false
+        val document = editor.document
+        val line = document.getLineNumber(carets.offset)
+        if (line >= lines.size) return false
+        val start = document.getLineStartOffset(line)
+        val end = document.getLineEndOffset(line)
+        val typed = document.charsSequence.subSequence(start, end).toString()
+        val wanted = lines[line]
+        val indent = wanted.takeWhile { it == ' ' || it == '\t' }
+        if (indent.length == wanted.length || indent.length <= typed.length || !indent.startsWith(typed)) return false
+        WriteCommandAction.runWriteCommandAction(project, "Jump to Shadow Text", null, {
+            document.insertString(end, indent.substring(typed.length))
+            carets.moveToOffset(start + indent.length)
+        })
+        return true
+    }
+
+    /**
+     * After Enter: the new line gets the indent of the original line it shadows, in place of the indent the IDE worked
+     * out from the half-typed code (which is often wrong, and would show as a mistake). Lines with text are left alone.
+     */
+    fun matchIndent() {
+        val carets = editor.caretModel
+        if (carets.caretCount != 1) return
+        val document = editor.document
+        val line = document.getLineNumber(carets.offset)
+        if (line >= lines.size) return
+        val start = document.getLineStartOffset(line)
+        val end = document.getLineEndOffset(line)
+        val typed = document.charsSequence.subSequence(start, end)
+        if (!typed.isBlank()) return
+        val wanted = lines[line]
+        val indent = if (wanted.isBlank()) "" else wanted.takeWhile { it == ' ' || it == '\t' }
+        if (typed.toString() == indent) return
+        ApplicationManager.getApplication().runWriteAction {
+            document.replaceString(start, end, indent)
+            carets.moveToOffset(start + indent.length)
+        }
+    }
+
+    /**
+     * Enter in a shadow copy is a plain line break: nothing is generated (no comment stubs, no closing braces) and no
+     * indent is guessed. An empty new line starts at the indent of the original line it shadows; text after the caret
+     * moves down as it is. With [fromLineEnd] the break is made at the end of the line (Start New Line). False when
+     * it can't be done here, and the IDE's own Enter runs.
+     */
+    fun plainEnter(fromLineEnd: Boolean): Boolean {
+        val carets = editor.caretModel
+        val document = editor.document
+        if (carets.caretCount != 1 || !document.isWritable) return false
+        ApplicationManager.getApplication().runWriteAction {
+            val selection = editor.selectionModel
+            if (selection.hasSelection() && !fromLineEnd) {
+                val start = selection.selectionStart
+                document.deleteString(start, selection.selectionEnd)
+                carets.moveToOffset(start)
+            }
+            selection.removeSelection()
+            val line = document.getLineNumber(carets.offset)
+            val end = document.getLineEndOffset(line)
+            val offset = if (fromLineEnd) end else carets.offset
+            if (document.charsSequence.subSequence(offset, end).isBlank()) {
+                val wanted = lines.getOrNull(line + 1) ?: ""
+                val indent = if (wanted.isBlank()) "" else wanted.takeWhile { it == ' ' || it == '\t' }
+                document.replaceString(offset, end, "\n" + indent)
+                carets.moveToOffset(offset + 1 + indent.length)
+            } else {
+                document.insertString(offset, "\n")
+                carets.moveToOffset(offset + 1)
+            }
+            stroke(offset, '\n')
+            editor.scrollingModel.scrollToCaret(ScrollType.RELATIVE)
+        }
+        return true
+    }
+
+    // ---- typing statistics, shown at the top right of the tab --------------------------------------------------------
+
+    private val statsLabel = JBLabel()
+
+    /**
+     * Puts the statistics at the top right of the tab, left of the IDE's own status there ("OFF"), in its colour. If
+     * that corner can't be used, they go on a thin bar above the text.
+     */
+    private fun installStats() {
+        statsLabel.border = JBUI.Borders.empty(0, 10)
+        statsLabel.toolTipText = "Speed (characters per minute, spaces and Enter included)  ·  accuracy  ·  typed / all characters"
+        try {
+            val pane = (editor as? EditorEx)?.scrollPane as? JBScrollPane
+            val status = pane?.statusComponent
+            if (pane != null && status != null) {
+                val both = JPanel(BorderLayout()).apply { isOpaque = false }
+                pane.statusComponent = both
+                both.add(statsLabel, BorderLayout.WEST)
+                both.add(status, BorderLayout.CENTER)
+                pane.revalidate()
+                pane.repaint()
+            } else {
+                val manager = FileEditorManager.getInstance(project)
+                manager.allEditors.firstOrNull { (it as? TextEditor)?.editor === editor }?.let { fileEditor ->
+                    val bar = JPanel(BorderLayout()).apply { border = JBUI.Borders.empty(2, 0) }
+                    bar.add(statsLabel, BorderLayout.EAST)
+                    manager.addTopComponent(fileEditor, bar)
+                }
+            }
+        } catch (e: Exception) {
+            LOG.warn("Shadow Typing: no place for the statistics", e)
+        }
+        val timer = Timer(500) { showStats() }
+        timer.start()
+        Disposer.register(this) { timer.stop() }
+        showStats()
+    }
+
+    private fun showStats() {
+        if (editor.isDisposed) return
+        val text = stats()
+        statsLabel.foreground = editor.colorsScheme.getColor(STATS_COLOR) ?: UIUtil.getContextHelpForeground()
+        if (statsLabel.text != text) {
+            statsLabel.text = text
+            statsLabel.parent?.let {
+                it.revalidate()
+                it.parent?.revalidate()
+            }
+        }
+    }
+
+    private var strokes = 0
+    private var rightStrokes = 0
+    private var activeMillis = 0L
+    private var lastStroke = 0L
+    private var rightTotal = 0 to 0
+
+    /**
+     * One key typed: [c] now stands at [offset]. Counted for the speed (every character, spaces and Enter too) and for
+     * the accuracy (was it the character the original has there). Pauses longer than [MAX_PAUSE] don't count as typing.
+     */
+    fun stroke(offset: Int, c: Char) {
+        val now = System.currentTimeMillis()
+        if (lastStroke != 0L) activeMillis += (now - lastStroke).coerceAtMost(MAX_PAUSE)
+        lastStroke = now
+        strokes++
+        shadow.rememberPlace(original, editor.caretModel.offset)
+        val document = editor.document
+        if (offset < 0 || offset >= document.textLength) return
+        val line = document.getLineNumber(offset)
+        val column = offset - document.getLineStartOffset(line)
+        val right = if (c == '\n') line + 1 < lines.size else line < lines.size && column < lines[line].length && lines[line][column] == c
+        if (right) rightStrokes++
+    }
+
+    /** "312 cpm · 97% · 1240/5318": speed, accuracy, right characters of all there are to type. */
+    fun stats(): String {
+        val speed = if (activeMillis < 2000) "–" else (strokes * 60000L / activeMillis).toString()
+        val accuracy = if (strokes == 0) "–" else (rightStrokes * 100 / strokes).toString() + "%"
+        return "$speed cpm  ·  $accuracy  ·  ${rightTotal.first}/${rightTotal.second}"
+    }
+
+    private fun unfold() {
+        val folding = editor.foldingModel
+        folding.runBatchFoldingOperation { folding.allFoldRegions.forEach { it.isExpanded = true } }
+    }
+
+    private fun scheduleSave() {
+        val text = editor.document.text
+        saveAlarm.cancelAllRequests()
+        saveAlarm.addRequest({ write(path, text) }, 400)
+    }
+
+    /**
+     * Keeps the copy at as many lines as the original, so every line stays the shadow of the same original line. A new
+     * line (Enter, a paste) takes the place of the next empty line below; removed lines leave empty lines behind. Text
+     * further down never moves.
+     */
+    private fun keepLines() {
+        if (!linesChanged || fixing || editor.isDisposed) return
+        linesChanged = false
+        // Undo and Redo bring back a state that was right already
+        if (UndoManager.getInstance(project).isUndoOrRedoInProgress) return
+        val document = editor.document
+        val delta = document.lineCount.coerceAtLeast(1) - lines.size
+        if (delta == 0 || !document.isWritable) return
+        fixing = true
+        try {
+            ApplicationManager.getApplication().runWriteAction {
+                val caret = editor.caretModel.offset
+                val changed = document.getLineNumber(changeEnd.coerceIn(0, document.textLength))
+                if (delta > 0) {
+                    val caretLine = document.getLineNumber(caret)
+                    var left = delta
+                    var line = changed + 1
+                    while (left > 0 && line < document.lineCount) {
+                        val start = document.getLineStartOffset(line)
+                        val end = document.getLineEndOffset(line)
+                        if (line != caretLine && document.charsSequence.subSequence(start, end).isBlank()) {
+                            document.deleteString(start - 1, end)
+                            left--
+                        } else line++
+                    }
+                } else {
+                    document.insertString(document.getLineEndOffset(changed), "\n".repeat(-delta))
+                    if (editor.caretModel.offset != caret) editor.caretModel.moveToOffset(caret)
+                }
+            }
+        } finally {
+            fixing = false
+        }
+    }
+
+    /**
+     * The tab's own syntax colours are switched off: the IDE colours half-typed code wrongly (below a comment that is
+     * not closed yet, everything is a comment). What is typed right is coloured as the original is, see [refresh].
+     */
+    private var plain: EditorHighlighter? = null
+
+    private fun plainColours() {
+        val ex = editor as? EditorEx ?: return
+        val wanted = plain ?: EditorHighlighterFactory.getInstance()
+            .createEditorHighlighter(PlainTextFileType.INSTANCE, editor.colorsScheme, project).also { plain = it }
+        // The IDE sets its own again a moment after the tab opens, and when the colour scheme changes
+        if (ex.highlighter !== wanted) ex.highlighter = wanted
+    }
+
+    private fun refresh() {
+        plainColours()
+        val document = editor.document
+        val text = document.charsSequence
+        val compared = ShadowDiff.compare(text, target)
+        val mistakes = compared.mistakes
+        val wanted = ArrayList<Triple<Int, Int, Int>>()
+        for (range in mistakes) if (range.endOffset <= document.textLength) wanted += Triple(range.startOffset, range.endOffset, MISTAKE_MARK)
+        // Green behind what is typed right, line by line: only behind the typed characters, never the rest of a line
+        var m = 0
+        for (line in 0 until document.lineCount) {
+            if (wanted.size >= MAX_MARKS) break
+            val start = document.getLineStartOffset(line)
+            val end = document.getLineEndOffset(line)
+            if (start == end || text.subSequence(start, end).isBlank()) continue
+            while (m < mistakes.size && mistakes[m].endOffset <= start) m++
+            addOutside(mistakes, m, start, end, TYPED_MARK, wanted)
+        }
+        // Its colours: those the same place of the original has
+        for (part in wanted.filter { it.third == TYPED_MARK }) colourAsOriginal(part.first, part.second, wanted)
+        apply(wanted)
+        // The faint text is painted by one highlighter over the whole text; replacing the whole text drops it
+        if (painter?.isValid != true) {
+            painter = editor.markupModel.addRangeHighlighter(0, document.textLength, HighlighterLayer.FIRST, null, HighlighterTargetArea.EXACT_RANGE).apply {
+                isGreedyToLeft = true
+                isGreedyToRight = true
+                customRenderer = CustomHighlighterRenderer { _, _, g -> paintShadows(g) }
+            }
+            editor.contentComponent.repaint()
+        }
+        rightTotal = compared.correct.coerceAtMost(compared.total) to compared.total
+        shadow.update(original, ShadowProject.Status(compared.percent, compared.done))
+    }
+
+    /**
+     * [from, to) is typed right, so it is the same text as at the same place of the original: each piece of it gets the
+     * colour it has there. A comment gets plain dark text, as the comment colour is too close to the shadow's.
+     */
+    private fun colourAsOriginal(from: Int, to: Int, wanted: MutableList<Triple<Int, Int, Int>>) {
+        val document = editor.document
+        val coloured = originalColours()
+        var line = document.getLineNumber(from)
+        var at = from
+        while (at < to) {
+            val lineStart = document.getLineStartOffset(line)
+            val end = minOf(document.getLineEndOffset(line), to)
+            if (line < lines.size && end > at) {
+                if (coloured == null) wanted += Triple(at, end, COMMENT_MARK)
+                else {
+                    // Offsets of the original are offsets here plus [shift]
+                    val shift = lineStarts[line] - lineStart
+                    val last = minOf(end + shift, lineStarts[line] + lines[line].length)
+                    val tokens = coloured.createIterator(at + shift)
+                    while (!tokens.atEnd() && tokens.start < last) {
+                        val start = maxOf(tokens.start, at + shift) - shift
+                        val stop = minOf(tokens.end, last) - shift
+                        val kind = if (isComment(tokens.tokenType)) COMMENT_MARK else variant(tokens.textAttributes)
+                        if (stop > start && kind >= 0) {
+                            val before = wanted.last()
+                            // One mark for neighbours of one colour
+                            if (before.third == kind && before.second == start) wanted[wanted.size - 1] = Triple(before.first, stop, kind)
+                            else wanted += Triple(start, stop, kind)
+                        }
+                        tokens.advance()
+                    }
+                }
+            }
+            line++
+            if (line >= document.lineCount) break
+            at = document.getLineStartOffset(line)
+        }
+    }
+
+    /** Where each line of the original starts in it. */
+    private val lineStarts: IntArray by lazy {
+        val starts = IntArray(lines.size)
+        for (i in 1 until lines.size) starts[i] = starts[i - 1] + lines[i - 1].length + 1
+        starts
+    }
+
+    /** The original's own syntax colours, by its lexer, in the colour scheme of this editor (light or dark). */
+    private var originalColours: EditorHighlighter? = null
+    private var coloursFailed = false
+
+    private fun originalColours(): EditorHighlighter? {
+        if (originalColours == null && !coloursFailed) {
+            try {
+                originalColours = EditorHighlighterFactory.getInstance().createEditorHighlighter(project, original).apply { setText(target) }
+            } catch (e: Exception) {
+                coloursFailed = true
+                LOG.warn("Shadow Typing: no syntax colours for ${original.name}", e)
+            }
+        }
+        return originalColours
+    }
+
+    /** The theme or colour scheme changed: every colour taken from the old one is dropped and worked out again. */
+    private fun coloursChanged() {
+        if (editor.isDisposed) return
+        originalColours = null
+        coloursFailed = false
+        plain = null
+        variants.clear()
+        variantKinds.clear()
+        marks.forEach { editor.markupModel.removeHighlighter(it) }
+        marks.clear()
+        refresh()
+    }
+
+    /** Colours of code taken from the original, each with its number as a kind of mark. */
+    private val variants = ArrayList<TextAttributes>()
+    private val variantKinds = HashMap<Pair<Int, Int>, Int>()
+
+    private fun variant(attributes: TextAttributes?): Int {
+        val colour = attributes?.foregroundColor ?: editor.colorsScheme.defaultForeground
+        val font = attributes?.fontType ?: Font.PLAIN
+        // The colour text has anyway: no mark needed
+        if (font == Font.PLAIN && colour == editor.colorsScheme.defaultForeground) return -1
+        return variantKinds.getOrPut(colour.rgb to font) {
+            variants += TextAttributes(colour, null, null, null, font)
+            FIRST_VARIANT + variants.size - 1
+        }
+    }
+
+    /** Adds the parts of [start, end) that are not in [mistakes] (looked at from index [first]) to [wanted]. */
+    private fun addOutside(mistakes: List<TextRange>, first: Int, start: Int, end: Int, kind: Int, wanted: MutableList<Triple<Int, Int, Int>>) {
+        var from = start
+        var k = first
+        while (from < end) {
+            val next = if (k < mistakes.size && mistakes[k].startOffset < end) mistakes[k] else null
+            val to = next?.startOffset?.coerceAtLeast(from) ?: end
+            if (to > from) wanted += Triple(from, to, kind)
+            if (next == null) break
+            from = maxOf(from, next.endOffset)
+            k++
+        }
+    }
+
+    /**
+     * Makes the marks in the editor match [wanted], touching only those that differ: marks that are right already
+     * stay as they are, so nothing blinks while typing.
+     */
+    private fun apply(wanted: List<Triple<Int, Int, Int>>) {
+        val markup = editor.markupModel
+        val old = HashMap<Triple<Int, Int, Int>, RangeHighlighter>()
+        for (mark in marks) {
+            val kind = mark.getUserData(KIND)
+            if (!mark.isValid || kind == null || old.putIfAbsent(Triple(mark.startOffset, mark.endOffset, kind), mark) != null) {
+                markup.removeHighlighter(mark)
+            }
+        }
+        marks.clear()
+        for (want in wanted) {
+            marks += old.remove(want) ?: when (want.third) {
+                MISTAKE_MARK -> markup.addRangeHighlighter(want.first, want.second, LAYER, MISTAKE, HighlighterTargetArea.EXACT_RANGE)
+                // Grows with what is typed at its end, so a new character is green at once
+                TYPED_MARK -> markup.addRangeHighlighter(want.first, want.second, LAYER - 2, TYPED, HighlighterTargetArea.EXACT_RANGE)
+                    .apply { isGreedyToRight = true }
+                COMMENT_MARK -> markup.addRangeHighlighter(want.first, want.second, LAYER - 1, TYPED_COMMENT, HighlighterTargetArea.EXACT_RANGE)
+                else -> markup.addRangeHighlighter(want.first, want.second, LAYER - 1, variants[want.third - FIRST_VARIANT], HighlighterTargetArea.EXACT_RANGE)
+            }.apply { putUserData(KIND, want.third) }
+        }
+        old.values.forEach { markup.removeHighlighter(it) }
+    }
+
+    private val commentTypes = HashMap<IElementType, Boolean>()
+
+    private fun isComment(type: IElementType?): Boolean {
+        if (type == null) return false
+        return commentTypes.getOrPut(type) {
+            val name = type.toString().uppercase()
+            "COMMENT" in name || "DOC" in name ||
+                LanguageParserDefinitions.INSTANCE.forLanguage(type.language)?.commentTokens?.contains(type) == true
+        }
+    }
+
+    /** Paints, after the text of each visible line, the part of the original line that is not typed yet. */
+    private fun paintShadows(g: Graphics) {
+        val document = editor.document
+        val clip = g.clipBounds ?: return
+        val count = minOf(document.lineCount.coerceAtLeast(1), lines.size)
+        val first = editor.xyToLogicalPosition(Point(0, clip.y)).line
+        val last = minOf(editor.xyToLogicalPosition(Point(0, clip.y + clip.height)).line, count - 1)
+        if (first > last) return
+        val font = editor.colorsScheme.getFont(EditorFontType.ITALIC)
+        val metrics = g.getFontMetrics(font)
+        val tabSize = editor.settings.getTabSize(project)
+        g.font = font
+        g.color = SHADOW_COLOR
+        for (line in first..last) {
+            val wanted = lines[line]
+            val end = document.getLineEndOffset(line)
+            val typed = end - document.getLineStartOffset(line)
+            if (typed >= wanted.length || editor.foldingModel.isOffsetCollapsed(end)) continue
+            val at = editor.offsetToXY(end)
+            g.drawString(expandTabs(wanted.substring(typed), tabSize), at.x, at.y + (editor.lineHeight - metrics.height) / 2 + metrics.ascent)
         }
     }
 
     override fun dispose() {
-        ghosts.forEach(Disposer::dispose)
-        ghosts.clear()
+        saveAlarm.cancelAllRequests()
+        if (!editor.isDisposed) {
+            marks.forEach { editor.markupModel.removeHighlighter(it) }
+            painter?.let { editor.markupModel.removeHighlighter(it) }
+            write(path, editor.document.text)
+        }
     }
 
     companion object {
         val KEY = Key.create<ShadowSession>("ShadowTyping.session")
 
-        fun of(editor: Editor): ShadowSession? = editor.getUserData(KEY)
+        private const val LAYER = HighlighterLayer.SELECTION - 1
 
-        private fun expandTabs(line: String, tabSize: Int): String =
-            if ('\t' !in line) line else buildString {
-                for (c in line) if (c == '\t') repeat(tabSize - length % tabSize.coerceAtLeast(1)) { append(' ') } else append(c)
+        /** Everything typed right: a light, see-through green behind it. */
+        private val TYPED = TextAttributes(null, JBColor(Color(76, 175, 80, 50), Color(98, 181, 67, 38)), null, null, Font.PLAIN)
+
+        /** Typed comments: plain dark text, as they would otherwise be grey italic like the shadow. */
+        private val TYPED_COMMENT = TextAttributes(JBColor(Color(0x1E1F22), Color(0xDFE1E5)), null, null, null, Font.PLAIN)
+
+        /** Marks are not added past this many, to keep typing quick in huge files. */
+        private const val MAX_MARKS = 20000
+
+        private val KIND = Key.create<Int>("ShadowTyping.mark")
+        private val LOG = Logger.getInstance(ShadowSession::class.java)
+
+        /** The colour of the IDE's own status text at the top right of an editor. */
+        private val STATS_COLOR = ColorKey.createColorKey("ActionButton.iconTextForeground", UIUtil.getContextHelpForeground())
+
+        /** A longer pause between two keys is a break, not slow typing. */
+        private const val MAX_PAUSE = 5000L
+
+        private const val MISTAKE_MARK = 0
+        private const val TYPED_MARK = 1
+        private const val COMMENT_MARK = 2
+        private const val FIRST_VARIANT = 3
+
+        private val SHADOW_COLOR = JBColor(Gray._160, Gray._100)
+
+        /** Mistakes: a soft, see-through red background with text in a matching red (dark on light themes, pale on dark). */
+        private val MISTAKE = TextAttributes(
+            JBColor(Color(0x8C1D18), Color(0xFFC9C4)), JBColor(Color(229, 83, 75, 60), Color(225, 70, 65, 120)), null, null, Font.PLAIN,
+        )
+
+        fun of(editor: Editor?): ShadowSession? = editor?.getUserData(KEY)
+
+        private fun write(path: Path, text: String) {
+            try {
+                Files.createDirectories(path.parent)
+                Files.writeString(path, text)
+            } catch (_: Exception) {
+                // The next change tries again
             }
+        }
+
+        private fun expandTabs(line: String, tabSize: Int): String {
+            if ('\t' !in line) return line
+            val size = tabSize.coerceAtLeast(1)
+            return buildString { for (c in line) if (c == '\t') repeat(size - length % size) { append(' ') } else append(c) }
+        }
+
+        private fun breaks(text: CharSequence): Int = text.count { it == '\n' }
+
+        /** A new copy: as many lines as [target], all empty, with the package and import lines when [prefill] is on. */
+        fun skeleton(target: String, prefill: Boolean): String {
+            val filled = if (prefill) header(target) else ""
+            return filled + "\n".repeat(breaks(target) - breaks(filled))
+        }
+
+        /** A saved copy with fewer lines than [target] (saved by an earlier version) gets empty lines at the end. */
+        fun pad(saved: String, target: String): String = saved + "\n".repeat((breaks(target) - breaks(saved)).coerceAtLeast(0))
 
         private val IMPORT_PREFIXES = listOf("package ", "import ", "@file:", "#include", "#import", "using ", "from ", "require ", "use ")
         private val COMMENT_PREFIXES = listOf("//", "/*", "*", "#", "<?php", "'use strict'", "\"use strict\"")
@@ -256,52 +793,6 @@ class ShadowSession(
             if (end == 0) return ""
             while (end < text.length && text[end] == '\n') end++
             return text.substring(0, end)
-        }
-    }
-}
-
-private val GHOST_COLOR = JBColor(Gray._160, Gray._100)
-
-private fun ghostFont(editor: Editor): Font = editor.colorsScheme.getFont(EditorFontType.ITALIC)
-
-/** Baseline of a line of [editor] text drawn in [top]..[top] + line height. */
-private fun baseline(editor: Editor, g: Graphics, top: Int): Int {
-    val metrics = g.getFontMetrics(ghostFont(editor))
-    return top + (editor.lineHeight - metrics.height) / 2 + metrics.ascent
-}
-
-/** The rest of the current line, after the caret. */
-private class InlineGhost(private val editor: Editor, private val text: String) : EditorCustomElementRenderer {
-    override fun calcWidthInPixels(inlay: Inlay<*>): Int =
-        editor.contentComponent.getFontMetrics(ghostFont(editor)).stringWidth(text).coerceAtLeast(1)
-
-    override fun paint(inlay: Inlay<*>, g: Graphics, targetRegion: Rectangle, textAttributes: TextAttributes) {
-        g.font = ghostFont(editor)
-        g.color = GHOST_COLOR
-        g.drawString(text, targetRegion.x, baseline(editor, g, targetRegion.y))
-    }
-}
-
-/** All the lines after the current one; only the visible ones are drawn. */
-private class BlockGhost(private val editor: Editor, private val lines: List<String>) : EditorCustomElementRenderer {
-    private val width: Int by lazy {
-        val metrics = editor.contentComponent.getFontMetrics(ghostFont(editor))
-        (lines.maxOfOrNull { it.length } ?: 0) * metrics.charWidth('m') + 1
-    }
-
-    override fun calcWidthInPixels(inlay: Inlay<*>): Int = width
-
-    override fun calcHeightInPixels(inlay: Inlay<*>): Int = lines.size * editor.lineHeight
-
-    override fun paint(inlay: Inlay<*>, g: Graphics, targetRegion: Rectangle, textAttributes: TextAttributes) {
-        val lineHeight = editor.lineHeight
-        val clip = g.clipBounds ?: targetRegion
-        val first = ((clip.y - targetRegion.y) / lineHeight).coerceAtLeast(0)
-        val last = ((clip.y + clip.height - targetRegion.y) / lineHeight).coerceAtMost(lines.size - 1)
-        g.font = ghostFont(editor)
-        g.color = GHOST_COLOR
-        for (i in first..last) {
-            if (lines[i].isNotEmpty()) g.drawString(lines[i], targetRegion.x, baseline(editor, g, targetRegion.y + i * lineHeight))
         }
     }
 }

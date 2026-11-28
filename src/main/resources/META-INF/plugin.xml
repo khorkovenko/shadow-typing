@@ -4,28 +4,42 @@
     <vendor url="https://github.com/khorkovenko/shadow-typing">khorkovenko</vendor>
 
     <description><![CDATA[
-        <p>Learn your own code by retyping it. Turn Shadow Typing on with the button in the Project tool window and every
-        file of the project gets a mark: a red cross while it isn't retyped yet (with how far you got), a green tick when it is.</p>
+        <p>Learn your own code by retyping it. Turn Shadow Typing on in its tool window and every file of the project gets
+        a mark: a red cross while it isn't retyped yet (with how far you got), a green tick when it is.</p>
         <ul>
-            <li>Double-click a file to open its <b>Shadow</b> tab: the original is drawn faintly and you type over it.
-                Only the right next character is accepted; a wrong key does nothing. No completion, no auto-inserted brackets.</li>
-            <li>Package and import lines and the indentation of each line can be typed for you (on by default).</li>
-            <li>Shadow copies are saved like normal files, but outside the project, so version control never sees them.</li>
+            <li>Open a file as a <b>shadow copy</b>: a tab of its own that works exactly like the normal editor
+                (highlighting, completion, shortcuts). The rest of the original is shown faintly after your text; it
+                can't be accepted, only typed.</li>
+            <li>Wrong characters, extra spaces and extra lines are marked in red while you type.</li>
+            <li>New copies can start with the package and import lines (on by default).</li>
+            <li>Shadow copies are saved outside the project, in the IDE's cache folder, so version control never sees them.
+                Copies of deleted files and of projects no longer on disk are removed automatically.</li>
             <li>Only your project's own files are covered, not libraries. Exclude files or folders, or add others,
-                with the Project view menu.</li>
+                with the context menu.</li>
         </ul>
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>
 
     <extensions defaultExtensionNs="com.intellij">
-        <fileEditorProvider implementation="io.github.khorkovenko.shadowtyping.ShadowEditorProvider"/>
-        <editorTypedHandler implementationClass="io.github.khorkovenko.shadowtyping.ShadowTypedHandler"/>
-        <editorActionHandler action="EditorEnter" implementationClass="io.github.khorkovenko.shadowtyping.ShadowEnterHandler"/>
-        <editorActionHandler action="EditorTab" implementationClass="io.github.khorkovenko.shadowtyping.ShadowTabHandler"/>
-        <editorActionHandler action="EditorBackSpace" implementationClass="io.github.khorkovenko.shadowtyping.ShadowBackspaceHandler"/>
+        <editorTabTitleProvider implementation="io.github.khorkovenko.shadowtyping.ShadowTabTitleProvider"/>
+        <editorFactoryListener implementation="io.github.khorkovenko.shadowtyping.ShadowFoldingOff"/>
+        <problemHighlightFilter implementation="io.github.khorkovenko.shadowtyping.ShadowNoProblems"/>
+        <completion.contributor language="any" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowNoCompletion"/>
+        <typedHandler order="first" implementation="io.github.khorkovenko.shadowtyping.ShadowNoAutoPopup"/>
+        <editorActionHandler action="ExpandLiveTemplateByTab" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowNoTemplates"/>
+        <editorActionHandler action="ExpandLiveTemplateCustom" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowNoTemplates"/>
+        <editorActionHandler action="EditorEnter" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowPlainEnter"/>
+        <editorActionHandler action="EditorStartNewLine" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowPlainNewLine"/>
+        <editorActionHandler action="EditorStartNewLineBefore" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowEnterIndent"/>
+        <editorActionHandler action="EditorLineStart" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowJumpToText"/>
+        <editorActionHandler action="EditorLineEnd" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowJumpToText"/>
+        <editorActionHandler action="EditorNextWord" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowJumpToText"/>
+        <editorActionHandler action="EditorNextWordInDifferentHumpsMode" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowJumpToText"/>
         <projectViewNodeDecorator implementation="io.github.khorkovenko.shadowtyping.ShadowNodeDecorator"/>
         <postStartupActivity implementation="io.github.khorkovenko.shadowtyping.ShadowStartup"/>
+        <toolWindow id="Shadow Typing" anchor="right" secondary="false" icon="/icons/shadowTyping.svg"
+                    factoryClass="io.github.khorkovenko.shadowtyping.ShadowToolWindowFactory"/>
         <applicationConfigurable parentId="tools" id="io.github.khorkovenko.shadowtyping.settings"
                                  displayName="Shadow Typing"
                                  instance="io.github.khorkovenko.shadowtyping.ShadowConfigurable"/>
@@ -34,17 +48,51 @@
     <actions>
         <action id="ShadowTyping.Toggle" class="io.github.khorkovenko.shadowtyping.ToggleShadowTypingAction"
                 text="Shadow Typing" description="Turn Shadow Typing on or off for this project"
+                icon="/icons/shadowTyping.svg"/>
+        <action id="ShadowTyping.Settings" class="io.github.khorkovenko.shadowtyping.ShadowSettingsAction"
+                text="Shadow Typing Settings..." description="Where shadow copies are saved, and how new copies start"
+                icon="AllIcons.General.Settings">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+        <!-- Project view menu: "Turn Shadow Typing On" while it is off, a "Shadow Typing" submenu while it is on -->
+        <action id="ShadowTyping.TurnOn" class="io.github.khorkovenko.shadowtyping.TurnOnShadowTypingAction"
+                text="Turn Shadow Typing On" description="Mark every file of the project and retype them in shadow copies"
                 icon="/icons/shadowTyping.svg">
-            <!-- Leftmost of the Project tool window's header buttons, before Select Opened File -->
-            <add-to-group group-id="ProjectViewToolbar" anchor="first"/>
-        </action>
-        <action id="ShadowTyping.Exclude" class="io.github.khorkovenko.shadowtyping.ExcludeFromShadowAction"
-                text="Exclude from Shadow Typing" description="Leave these files or folders out of Shadow Typing">
             <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
         </action>
-        <action id="ShadowTyping.Include" class="io.github.khorkovenko.shadowtyping.IncludeInShadowAction"
-                text="Include in Shadow Typing" description="Make shadow copies of these files too">
+        <group id="ShadowTyping.Menu" class="io.github.khorkovenko.shadowtyping.ShadowTypingMenu" popup="true"
+               text="Shadow Typing" icon="/icons/shadowTyping.svg">
             <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-        </action>
+            <add-to-group group-id="EditorTabPopupMenu" anchor="last"/>
+            <action id="ShadowTyping.Open" class="io.github.khorkovenko.shadowtyping.OpenShadowCopyAction"
+                    text="Open as Shadow Copy" description="Open the file's shadow copy in its own tab and retype it"/>
+            <separator/>
+            <action id="ShadowTyping.Exclude" class="io.github.khorkovenko.shadowtyping.ExcludeFromShadowAction"
+                    text="Exclude from Shadow Typing" description="Leave these files or folders out: no mark, no shadow copy"/>
+            <action id="ShadowTyping.Include" class="io.github.khorkovenko.shadowtyping.IncludeInShadowAction"
+                    text="Add to Shadow Typing" description="Bring these files or folders back into Shadow Typing"/>
+            <action id="ShadowTyping.Clear" class="io.github.khorkovenko.shadowtyping.ClearShadowCopyAction"
+                    text="Clear Typed Text..." description="Remove everything typed in the shadow copies of these files"
+                    icon="AllIcons.Actions.GC"/>
+            <action id="ShadowTyping.DeleteAll" class="io.github.khorkovenko.shadowtyping.DeleteAllShadowCopiesAction"
+                    text="Delete All Typed Text..." description="Remove everything typed in every shadow copy, in all projects"
+                    icon="AllIcons.Actions.ClearCash"/>
+            <action id="ShadowTyping.Continue" class="io.github.khorkovenko.shadowtyping.ContinueShadowTypingAction"
+                    text="Continue Where I Stopped" description="Open the shadow copy last typed in, at the place where typing stopped"
+                    icon="AllIcons.Actions.Resume"/>
+            <action id="ShadowTyping.IgnoreTypes" class="io.github.khorkovenko.shadowtyping.IgnoreFileTypesAction"
+                    text="Ignore File Types..." description="Choose the file types Shadow Typing leaves out"
+                    icon="AllIcons.General.Filter"/>
+            <separator/>
+            <action id="ShadowTyping.FillImports" class="io.github.khorkovenko.shadowtyping.FillImportsToggleAction"
+                    text="Fill In Imports" description="Start new shadow copies with the package and import lines"
+                    icon="AllIcons.ToolbarDecorator.Import"/>
+            <action id="ShadowTyping.OpenFolder" class="io.github.khorkovenko.shadowtyping.OpenShadowFolderAction"
+                    text="Open Shadow Copies Folder" description="Show where this project's shadow copies are saved"
+                    icon="AllIcons.Actions.MenuOpen"/>
+            <separator/>
+            <action id="ShadowTyping.TurnOff" class="io.github.khorkovenko.shadowtyping.TurnOffShadowTypingAction"
+                    text="Turn Shadow Typing Off" description="Remove the marks and close the shadow tabs"/>
+        </group>
     </actions>
 </idea-plugin>

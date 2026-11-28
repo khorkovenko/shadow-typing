@@ -20,11 +20,6 @@ class ShadowSettings : PersistentStateComponent<ShadowSettings.Data> {
         /** Type the package and import lines for you when a shadow copy is started. */
         @JvmField var prefillImports: Boolean = true
 
-        /** Type the indentation at the start of each line for you. */
-        @JvmField var autoIndent: Boolean = true
-
-        /** Extensions of the files that get a shadow copy, comma separated. */
-        @JvmField var extensions: String = DEFAULT_EXTENSIONS
     }
 
     private var data = Data()
@@ -37,15 +32,9 @@ class ShadowSettings : PersistentStateComponent<ShadowSettings.Data> {
     val storageRoot: Path
         get() = data.storageDir.trim().takeIf { it.isNotEmpty() }?.let { Path.of(it) } ?: defaultStorage()
 
-    val extensionSet: Set<String>
-        get() = data.extensions.split(',', ';', ' ').map { it.trim().removePrefix(".").lowercase() }.filter { it.isNotEmpty() }.toSet()
-
     companion object {
-        const val DEFAULT_EXTENSIONS =
-            "kt, kts, java, groovy, scala, js, jsx, ts, tsx, py, go, rs, c, h, cpp, hpp, cs, swift, php, rb, dart, sql, sh"
-
-        /** Inside the IDE's configuration folder: kept across restarts and cache cleanups, never part of a project. */
-        fun defaultStorage(): Path = PathManager.getConfigDir().resolve("shadow-typing")
+        /** Inside the IDE's system (cache) folder: never part of a project, and not synced or backed up with settings. */
+        fun defaultStorage(): Path = PathManager.getSystemDir().resolve("shadow-typing")
 
         fun getInstance(): ShadowSettings = service()
     }

@@ -1,25 +1,26 @@
 package io.github.khorkovenko.shadowtyping
 
+import com.intellij.ide.actions.RevealFileAction
 import com.intellij.ide.projectView.PresentationData
 import com.intellij.ide.projectView.ProjectViewNode
 import com.intellij.ide.projectView.ProjectViewNodeDecorator
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
-import com.intellij.openapi.actionSystem.DataContext
-import com.intellij.openapi.editor.Caret
-import com.intellij.openapi.editor.Editor
-import com.intellij.openapi.editor.actionSystem.EditorActionHandler
-import com.intellij.openapi.editor.actionSystem.TypedActionHandler
-import com.intellij.codeInsight.template.impl.editorActions.TypedActionHandlerBase
-import com.intellij.openapi.editor.actionSystem.ActionPlan
+import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.options.BoundConfigurable
+import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.DumbAwareToggleAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.startup.ProjectActivity
-import com.intellij.openapi.util.IconLoader
+import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
 import com.intellij.ui.JBColor
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.dsl.builder.AlignX
@@ -27,53 +28,9 @@ import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
 
-object ShadowIcons {
-    @JvmField val Toggle = IconLoader.getIcon("/icons/shadowTyping.svg", ShadowIcons::class.java)
-}
+// ---- on / off -----------------------------------------------------------------------------------------------------
 
-// ---- keys in a shadow editor ---------------------------------------------------------------------------------------
-
-/** Typed characters in a shadow editor go to its session; everywhere else nothing changes. */
-class ShadowTypedHandler(original: TypedActionHandler?) : TypedActionHandlerBase(original) {
-    override fun execute(editor: Editor, charTyped: Char, dataContext: DataContext) {
-        val session = ShadowSession.of(editor)
-        if (session != null) session.type(charTyped) else myOriginalHandler?.execute(editor, charTyped, dataContext)
-    }
-
-    // The IDE may draw a typed character ahead of time; in a shadow editor a wrong one must never appear
-    override fun beforeExecute(editor: Editor, c: Char, context: DataContext, plan: ActionPlan) {
-        if (ShadowSession.of(editor) == null) super.beforeExecute(editor, c, context, plan)
-    }
-}
-
-/** Base for Enter, Tab and Backspace: in a shadow editor they follow the original, elsewhere they work as usual. */
-abstract class ShadowKeyHandler(private val original: EditorActionHandler) : EditorActionHandler() {
-    abstract fun run(session: ShadowSession)
-
-    override fun doExecute(editor: Editor, caret: Caret?, dataContext: DataContext?) {
-        val session = ShadowSession.of(editor)
-        if (session != null) run(session) else original.execute(editor, caret, dataContext)
-    }
-
-    override fun isEnabledForCaret(editor: Editor, caret: Caret, dataContext: DataContext?): Boolean =
-        ShadowSession.of(editor) != null || original.isEnabled(editor, caret, dataContext)
-}
-
-class ShadowEnterHandler(original: EditorActionHandler) : ShadowKeyHandler(original) {
-    override fun run(session: ShadowSession) = session.enter()
-}
-
-class ShadowTabHandler(original: EditorActionHandler) : ShadowKeyHandler(original) {
-    override fun run(session: ShadowSession) = session.tab()
-}
-
-class ShadowBackspaceHandler(original: EditorActionHandler) : ShadowKeyHandler(original) {
-    override fun run(session: ShadowSession) = session.backspace()
-}
-
-// ---- Project view -------------------------------------------------------------------------------------------------
-
-/** The on/off button in the header of the Project tool window. */
+/** The on/off button of the Shadow Typing tool window. */
 class ToggleShadowTypingAction : DumbAwareToggleAction() {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
@@ -90,16 +47,72 @@ class ToggleShadowTypingAction : DumbAwareToggleAction() {
     }
 }
 
-/** "Exclude from Shadow Typing" / "Include in Shadow Typing" in the Project view menu, shown while it is on. */
+/** "Turn Shadow Typing On" in the Project view menu, shown only while it is off. */
+class TurnOnShadowTypingAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabledAndVisible = e.project?.let { !ShadowProject.getInstance(it).enabled } == true
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        e.project?.let { ShadowProject.getInstance(it).enabled = true }
+    }
+}
+
+/** "Turn Shadow Typing Off", at the end of the Shadow Typing submenu. */
+class TurnOffShadowTypingAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabledAndVisible = e.project?.let { ShadowProject.getInstance(it).enabled } == true
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        e.project?.let { ShadowProject.getInstance(it).enabled = false }
+    }
+}
+
+/** The "Shadow Typing" submenu of the Project view, shown only while it is on. */
+class ShadowTypingMenu : DefaultActionGroup() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabledAndVisible = e.project?.let { ShadowProject.getInstance(it).enabled } == true
+    }
+}
+
+// ---- files --------------------------------------------------------------------------------------------------------
+
+/** The selected files and the project's Shadow Typing, when it is on. A shadow tab stands for its original. */
+private fun selection(e: AnActionEvent): Pair<ShadowProject, List<VirtualFile>>? {
+    val project = e.project ?: return null
+    val shadow = ShadowProject.getInstance(project)
+    if (!shadow.enabled) return null
+    val files = (e.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)?.toList() ?: listOfNotNull(e.getData(CommonDataKeys.VIRTUAL_FILE)))
+        .map { ShadowFiles.originalOf(it) ?: it }
+    return if (files.isEmpty()) null else shadow to files
+}
+
+/** Opens the selected file's shadow copy in its own tab; only for files that take part. */
+class OpenShadowCopyAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun update(e: AnActionEvent) {
+        val (shadow, files) = selection(e) ?: return run { e.presentation.isEnabledAndVisible = false }
+        e.presentation.isVisible = true
+        e.presentation.isEnabled = files.size == 1 && shadow.eligible(files[0])
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val (shadow, files) = selection(e) ?: return
+        files.singleOrNull()?.takeIf { shadow.eligible(it) }?.let(shadow::openShadow)
+    }
+}
+
+/** "Exclude from Shadow Typing" / "Add to Shadow Typing": shown for the selected files it would change. */
 abstract class ShadowRuleAction(private val include: Boolean) : DumbAwareAction() {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
-    private fun targets(e: AnActionEvent): Pair<ShadowProject, List<com.intellij.openapi.vfs.VirtualFile>>? {
-        val project = e.project ?: return null
-        val shadow = ShadowProject.getInstance(project)
-        if (!shadow.enabled) return null
-        val files = e.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)?.toList().orEmpty()
-        val wanted = files.filter { shadow.isOn(it) != include }
+    private fun targets(e: AnActionEvent): Pair<ShadowProject, List<VirtualFile>>? {
+        val (shadow, files) = selection(e) ?: return null
+        val wanted = files.filter { shadow.isOn(it) != include && (!include || it.isDirectory || !it.fileType.isBinary) }
         return if (wanted.isEmpty()) null else shadow to wanted
     }
 
@@ -116,22 +129,142 @@ abstract class ShadowRuleAction(private val include: Boolean) : DumbAwareAction(
 class ExcludeFromShadowAction : ShadowRuleAction(include = false)
 class IncludeInShadowAction : ShadowRuleAction(include = true)
 
-/** A red cross (with how far it is typed) or a green tick after each file while Shadow Typing is on. */
+/** "Clear Typed Text": removes what was typed in the copies of the selected files or folders, after asking. */
+class ClearShadowCopyAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+
+    private fun targets(e: AnActionEvent): Pair<ShadowProject, List<VirtualFile>>? {
+        val (shadow, files) = selection(e) ?: return null
+        // A folder stands for every file in it that has a mark
+        val wanted = files.flatMap { f ->
+            if (f.isDirectory) shadow.statuses.keys.filter { it.startsWith(f.url + "/") }
+                .mapNotNull { VirtualFileManager.getInstance().findFileByUrl(it) }
+            else listOf(f).filter { shadow.eligible(it) }
+        }.distinct()
+        return if (wanted.isEmpty()) null else shadow to wanted
+    }
+
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabledAndVisible = targets(e) != null
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val (shadow, files) = targets(e) ?: return
+        val what = if (files.size == 1) "'${files[0].name}'" else "${files.size} files"
+        if (Messages.showYesNoDialog(e.project, "Remove everything typed in the shadow copy of $what? The original stays as it is.",
+                "Clear Shadow Copy", "Clear", "Cancel", Messages.getQuestionIcon()) != Messages.YES) return
+        shadow.clear(files)
+    }
+}
+
+/** Opens the folder with this project's shadow copies in the system file manager. */
+class OpenShadowFolderAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabledAndVisible = e.project?.let { ShadowProject.getInstance(it).enabled } == true
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project ?: return
+        val folder = ShadowProject.getInstance(project).storageFolder()
+        java.nio.file.Files.createDirectories(folder)
+        RevealFileAction.openDirectory(folder)
+    }
+}
+
+/** "Fill In Imports": a new shadow copy starts with the original's package and import lines. */
+class FillImportsToggleAction : DumbAwareToggleAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun isSelected(e: AnActionEvent): Boolean = ShadowSettings.getInstance().state.prefillImports
+    override fun setSelected(e: AnActionEvent, state: Boolean) {
+        ShadowSettings.getInstance().state.prefillImports = state
+        // Turned on: open copies that are still empty get their imports right away
+        if (state) e.project?.let { ShadowFiles.fillImports(it) }
+    }
+}
+
+/** "Ignore File Types...": tick the file types Shadow Typing leaves out. */
+class IgnoreFileTypesAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabledAndVisible = e.project?.let { ShadowProject.getInstance(it).enabled } == true
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project ?: return
+        val shadow = ShadowProject.getInstance(project)
+        val counts = com.intellij.openapi.progress.ProgressManager.getInstance().runProcessWithProgressSynchronously<Map<String, Int>, RuntimeException>(
+            { shadow.typesInProject() }, "Reading File Types", true, project,
+        ) ?: return
+        val dialog = IgnoreTypesDialog(project, counts, shadow.ignoredTypes)
+        if (dialog.showAndGet()) shadow.setIgnoredTypes(dialog.ignored())
+    }
+}
+
+private class IgnoreTypesDialog(project: Project, private val counts: Map<String, Int>, ignored: Set<String>) :
+    com.intellij.openapi.ui.DialogWrapper(project) {
+
+    private val boxes = (counts.keys + ignored).distinct()
+        .sortedWith(compareBy({ -(counts[it] ?: 0) }, { it }))
+        .associateWith { type ->
+            val n = counts[type] ?: 0
+            val label = if (type == ShadowProject.NO_EXTENSION) type else ".$type"
+            com.intellij.ui.components.JBCheckBox("$label  ($n file${if (n == 1) "" else "s"})", type in ignored)
+        }
+
+    init {
+        title = "Ignore File Types"
+        init()
+    }
+
+    fun ignored(): List<String> = boxes.filterValues { it.isSelected }.keys.toList()
+
+    override fun createCenterPanel(): javax.swing.JComponent {
+        val list = javax.swing.JPanel(com.intellij.ui.components.panels.VerticalLayout(4)).apply {
+            border = com.intellij.util.ui.JBUI.Borders.empty(4)
+            boxes.values.forEach { add(it) }
+        }
+        return javax.swing.JPanel(java.awt.BorderLayout(0, 8)).apply {
+            add(com.intellij.ui.components.JBLabel("Ticked file types are left out: no mark, no shadow copy."), java.awt.BorderLayout.NORTH)
+            add(com.intellij.ui.components.JBScrollPane(list).apply {
+                preferredSize = com.intellij.util.ui.JBUI.size(360, 360)
+            }, java.awt.BorderLayout.CENTER)
+        }
+    }
+}
+
+// ---- Project view marks -------------------------------------------------------------------------------------------
+
+/** A red cross or a green tick, and how much is typed, after each file while Shadow Typing is on. */
 class ShadowNodeDecorator : ProjectViewNodeDecorator {
     override fun decorate(node: ProjectViewNode<*>, data: PresentationData) {
         val project = node.project ?: return
         if (project.isDisposed) return
         val shadow = ShadowProject.getInstance(project)
         if (!shadow.enabled) return
-        val file = node.virtualFile ?: return
+        val file = fileOf(node) ?: return
         if (file.isDirectory || !shadow.eligible(file)) return
         if (data.coloredText.isEmpty()) data.addText(data.presentableText ?: file.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
         val status = shadow.statuses[file.url]
         if (status?.done == true) {
             data.addText("  ✓", DONE)
+            data.addText(" 100%", SimpleTextAttributes.GRAYED_ATTRIBUTES)
         } else {
             data.addText("  ✗", TODO)
-            if (status != null && status.percent > 0) data.addText(" ${status.percent}%", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+            data.addText(" ${status?.percent ?: 0}%", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+        }
+    }
+
+    /**
+     * The file a node stands for. A file that holds a single class is shown as that class, which has no file of its own;
+     * classes listed under an expanded file node are left alone so a file is marked once.
+     */
+    private fun fileOf(node: ProjectViewNode<*>): VirtualFile? {
+        node.virtualFile?.let { return it }
+        val element = node.value as? PsiElement ?: return null
+        if ((node.parent?.value as? PsiElement) is PsiFile) return null
+        return ReadAction.compute<VirtualFile?, RuntimeException> {
+            if (!element.isValid || element.parent !is PsiFile) null else element.containingFile?.virtualFile
         }
     }
 
@@ -141,13 +274,17 @@ class ShadowNodeDecorator : ProjectViewNodeDecorator {
     }
 }
 
-/** Reads the marks again when a project opens with Shadow Typing on. */
+/** Reads the marks again when a project opens with Shadow Typing on, and removes copies that are no longer needed. */
 class ShadowStartup : ProjectActivity {
     override suspend fun execute(project: Project) {
+        ShadowProject.removeCopiesOfMissingProjects()
         val shadow = ShadowProject.getInstance(project)
+        shadow.rememberLocation()
         if (shadow.enabled) shadow.rescan()
     }
 }
+
+// ---- settings -----------------------------------------------------------------------------------------------------
 
 /** Settings | Tools | Shadow Typing. */
 class ShadowConfigurable : BoundConfigurable("Shadow Typing") {
@@ -156,19 +293,50 @@ class ShadowConfigurable : BoundConfigurable("Shadow Typing") {
     override fun createPanel() = panel {
         row("Folder for shadow copies:") {
             textField().bindText({ data.storageDir }, { data.storageDir = it.trim() }).align(AlignX.FILL)
-                .comment("Empty: ${ShadowSettings.defaultStorage()}. Always outside your projects.")
+                .comment("Empty: ${ShadowSettings.defaultStorage()}. Always outside your projects, so version control never " +
+                    "sees the copies. Copies of deleted files and of projects no longer on disk are removed automatically.")
         }
-        row("File extensions:") {
-            textField().bindText({ data.extensions }, { data.extensions = it }).align(AlignX.FILL)
-                .comment("Files with these extensions get a shadow copy. Add others with the Project view menu.")
-        }
-        row { checkBox("Type package and import lines for me").bindSelected({ data.prefillImports }, { data.prefillImports = it }) }
-        row { checkBox("Type the indentation of each line for me").bindSelected({ data.autoIndent }, { data.autoIndent = it }) }
+        row { checkBox("Start new shadow copies with the package and import lines").bindSelected({ data.prefillImports }, { data.prefillImports = it }) }
     }
 
     override fun apply() {
         super.apply()
-        // Another folder or other extensions: the marks of every open project are read again
+        // Another folder: the marks of every open project are read again
         ProjectManager.getInstance().openProjects.forEach { p -> ShadowProject.getInstance(p).takeIf { it.enabled }?.rescan() }
+    }
+}
+
+/** Opens Settings | Tools | Shadow Typing. */
+class ShadowSettingsAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun actionPerformed(e: AnActionEvent) {
+        ShowSettingsUtil.getInstance().showSettingsDialog(e.project, ShadowConfigurable::class.java)
+    }
+}
+
+/** "Continue Where I Stopped": opens the shadow copy last typed in, with the caret where typing stopped. */
+class ContinueShadowTypingAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun update(e: AnActionEvent) {
+        val shadow = e.project?.let { ShadowProject.getInstance(it) }
+        e.presentation.isEnabled = shadow != null && shadow.enabled && shadow.lastPlace() != null
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        e.project?.let { ShadowProject.getInstance(it).continueTyping() }
+    }
+}
+
+/** "Delete All Typed Text": removes the shadow copies of every project, after asking. */
+class DeleteAllShadowCopiesAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val answer = Messages.showYesNoDialog(
+            e.project,
+            "Remove everything typed in every shadow copy, in all projects? This can't be undone. The original files stay as they are.",
+            "Delete All Typed Text", "Delete All", "Cancel", Messages.getWarningIcon(),
+        )
+        if (answer == Messages.YES) ShadowProject.deleteAllCopies()
     }
 }
