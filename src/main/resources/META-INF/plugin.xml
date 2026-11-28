@@ -1,0 +1,50 @@
+<idea-plugin>
+    <id>io.github.khorkovenko.shadowtyping</id>
+    <name>Shadow Typing</name>
+    <vendor url="https://github.com/khorkovenko/shadow-typing">khorkovenko</vendor>
+
+    <description><![CDATA[
+        <p>Learn your own code by retyping it. Turn Shadow Typing on with the button in the Project tool window and every
+        file of the project gets a mark: a red cross while it isn't retyped yet (with how far you got), a green tick when it is.</p>
+        <ul>
+            <li>Double-click a file to open its <b>Shadow</b> tab: the original is drawn faintly and you type over it.
+                Only the right next character is accepted; a wrong key does nothing. No completion, no auto-inserted brackets.</li>
+            <li>Package and import lines and the indentation of each line can be typed for you (on by default).</li>
+            <li>Shadow copies are saved like normal files, but outside the project, so version control never sees them.</li>
+            <li>Only your project's own files are covered, not libraries. Exclude files or folders, or add others,
+                with the Project view menu.</li>
+        </ul>
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <fileEditorProvider implementation="io.github.khorkovenko.shadowtyping.ShadowEditorProvider"/>
+        <editorTypedHandler implementationClass="io.github.khorkovenko.shadowtyping.ShadowTypedHandler"/>
+        <editorActionHandler action="EditorEnter" implementationClass="io.github.khorkovenko.shadowtyping.ShadowEnterHandler"/>
+        <editorActionHandler action="EditorTab" implementationClass="io.github.khorkovenko.shadowtyping.ShadowTabHandler"/>
+        <editorActionHandler action="EditorBackSpace" implementationClass="io.github.khorkovenko.shadowtyping.ShadowBackspaceHandler"/>
+        <projectViewNodeDecorator implementation="io.github.khorkovenko.shadowtyping.ShadowNodeDecorator"/>
+        <postStartupActivity implementation="io.github.khorkovenko.shadowtyping.ShadowStartup"/>
+        <applicationConfigurable parentId="tools" id="io.github.khorkovenko.shadowtyping.settings"
+                                 displayName="Shadow Typing"
+                                 instance="io.github.khorkovenko.shadowtyping.ShadowConfigurable"/>
+    </extensions>
+
+    <actions>
+        <action id="ShadowTyping.Toggle" class="io.github.khorkovenko.shadowtyping.ToggleShadowTypingAction"
+                text="Shadow Typing" description="Turn Shadow Typing on or off for this project"
+                icon="/icons/shadowTyping.svg">
+            <!-- Leftmost of the Project tool window's header buttons, before Select Opened File -->
+            <add-to-group group-id="ProjectViewToolbar" anchor="first"/>
+        </action>
+        <action id="ShadowTyping.Exclude" class="io.github.khorkovenko.shadowtyping.ExcludeFromShadowAction"
+                text="Exclude from Shadow Typing" description="Leave these files or folders out of Shadow Typing">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+        </action>
+        <action id="ShadowTyping.Include" class="io.github.khorkovenko.shadowtyping.IncludeInShadowAction"
+                text="Include in Shadow Typing" description="Make shadow copies of these files too">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>
