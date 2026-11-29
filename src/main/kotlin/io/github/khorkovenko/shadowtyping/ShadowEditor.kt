@@ -97,10 +97,10 @@ object ShadowFiles {
         val shadow = ShadowProject.getInstance(project)
         val path = shadow.shadowPath(original) ?: return null
         val saved = if (Files.isRegularFile(path)) StringUtil.convertLineSeparators(Files.readString(path)) else null
-        // A copy has as many lines as the original, all empty; the package and import lines are filled in when that
-        // option is on
+        // A copy has as many lines as the original, all empty to begin with. At every opening the options are applied
+        // to it: imports and comment lines are typed for you when their option is on, and taken out when it is off
         val target = shadow.targetText(original)
-        val text = saved?.let { ShadowSession.pad(it, target) } ?: ShadowSession.skeleton(target, ShadowSettings.getInstance().state.prefillImports)
+        val text = ShadowSession.withOptions(project, original, target, saved ?: "")
         return LightVirtualFile(original.name, original.fileType, text).apply {
             originalFile = original // lets the IDE resolve names and complete code as in the original
             isWritable = true
@@ -121,31 +121,22 @@ object ShadowFiles {
 
     /** Gives the open copies of [originals] a fresh start (after Clear). */
     fun restart(project: Project, originals: Collection<VirtualFile>) {
-        val prefill = ShadowSettings.getInstance().state.prefillImports
         val shadow = ShadowProject.getInstance(project)
         for ((original, copy) in openCopies(project)) {
             if (original !in originals) continue
             val document = FileDocumentManager.getInstance().getDocument(copy) ?: continue
-            val text = ShadowSession.skeleton(shadow.targetText(original), prefill)
+            val text = ShadowSession.withOptions(project, original, shadow.targetText(original), "")
             WriteCommandAction.runWriteCommandAction(project, "Clear Shadow Copy", null, { document.setText(text) })
         }
     }
 
-    /** Turning Fill In Imports on: in open copies, the package and import lines that are still empty are filled in. */
-    fun fillImports(project: Project) {
+    /** Fill In Imports or Fill In Comments was switched: the open copies get, or lose, those lines right away. */
+    fun applyOptions(project: Project) {
         val shadow = ShadowProject.getInstance(project)
         for ((original, copy) in openCopies(project)) {
             val document = FileDocumentManager.getInstance().getDocument(copy) ?: continue
-            val header = ShadowSession.header(shadow.targetText(original)).split('\n')
-            val lines = document.text.split('\n').toMutableList()
-            var changed = false
-            for (i in header.indices) {
-                if (i < lines.size && lines[i].isBlank() && header[i].isNotBlank()) {
-                    lines[i] = header[i]
-                    changed = true
-                }
-            }
-            if (changed) WriteCommandAction.runWriteCommandAction(project, "Fill In Imports", null, { document.setText(lines.joinToString("\n")) })
+            val text = ShadowSession.withOptions(project, original, shadow.targetText(original), document.text)
+            if (text != document.text) WriteCommandAction.runWriteCommandAction(project, "Shadow Typing Options", null, { document.setText(text) })
         }
     }
 
@@ -434,6 +425,32 @@ class ShadowSession(
         return "$speed cpm  ·  $accuracy  ·  ${rightTotal.first}/${rightTotal.second}"
     }
 
+    /**
+     * The selected lines (or the caret's line) are emptied, or with [fill] completed with the text of the original.
+     * The number of lines stays as it is. Without [fill] it is a switch: lines that are all complete are emptied,
+     * anything else is completed.
+     */
+    fun setLines(fill: Boolean?) {
+        val document = editor.document
+        val selection = editor.selectionModel
+        val from = if (selection.hasSelection()) selection.selectionStart else editor.caretModel.offset
+        val to = if (selection.hasSelection()) selection.selectionEnd else editor.caretModel.offset
+        val first = document.getLineNumber(from)
+        var last = document.getLineNumber(to)
+        // A selection that ends at the very start of a line doesn't take that line
+        if (last > first && to == document.getLineStartOffset(last)) last--
+        last = minOf(last, lines.size - 1)
+        if (first > last || !document.isWritable) return
+        val complete = (first..last).all {
+            document.charsSequence.subSequence(document.getLineStartOffset(it), document.getLineEndOffset(it)).toString() == lines[it]
+        }
+        val filling = fill ?: !complete
+        val text = (first..last).joinToString("\n") { if (filling) lines[it] else "" }
+        WriteCommandAction.runWriteCommandAction(project, if (filling) "Fill Lines" else "Clear Lines", null, {
+            document.replaceString(document.getLineStartOffset(first), document.getLineEndOffset(last), text)
+        })
+    }
+
     private fun unfold() {
         val folding = editor.foldingModel
         folding.runBatchFoldingOperation { folding.allFoldRegions.forEach { it.isExpanded = true } }
@@ -664,16 +681,7 @@ class ShadowSession(
         old.values.forEach { markup.removeHighlighter(it) }
     }
 
-    private val commentTypes = HashMap<IElementType, Boolean>()
-
-    private fun isComment(type: IElementType?): Boolean {
-        if (type == null) return false
-        return commentTypes.getOrPut(type) {
-            val name = type.toString().uppercase()
-            "COMMENT" in name || "DOC" in name ||
-                LanguageParserDefinitions.INSTANCE.forLanguage(type.language)?.commentTokens?.contains(type) == true
-        }
-    }
+    private fun isComment(type: IElementType?): Boolean = commentToken(type)
 
     /** Paints, after the text of each visible line, the part of the original line that is not typed yet. */
     private fun paintShadows(g: Graphics) {
@@ -761,14 +769,77 @@ class ShadowSession(
 
         private fun breaks(text: CharSequence): Int = text.count { it == '\n' }
 
-        /** A new copy: as many lines as [target], all empty, with the package and import lines when [prefill] is on. */
-        fun skeleton(target: String, prefill: Boolean): String {
-            val filled = if (prefill) header(target) else ""
-            return filled + "\n".repeat(breaks(target) - breaks(filled))
+        private val commentTypes = java.util.concurrent.ConcurrentHashMap<IElementType, Boolean>()
+
+        /** True for the tokens the file's language calls a comment (line, block and documentation comments). */
+        fun commentToken(type: IElementType?): Boolean {
+            if (type == null) return false
+            return commentTypes.getOrPut(type) {
+                val name = type.toString().uppercase()
+                "COMMENT" in name || "DOC" in name ||
+                    LanguageParserDefinitions.INSTANCE.forLanguage(type.language)?.commentTokens?.contains(type) == true
+            }
         }
 
-        /** A saved copy with fewer lines than [target] (saved by an earlier version) gets empty lines at the end. */
-        fun pad(saved: String, target: String): String = saved + "\n".repeat((breaks(target) - breaks(saved)).coerceAtLeast(0))
+        /**
+         * The lines of [target] that hold nothing but a comment, found by the lexer of the file's own language: so it
+         * is right for every file type the IDE knows, whatever its comment signs are. A comment after code on the same
+         * line doesn't make it a comment line.
+         */
+        fun commentLines(project: Project, original: VirtualFile, target: String): Set<Int> {
+            val result = HashSet<Int>()
+            try {
+                val highlighter = EditorHighlighterFactory.getInstance().createEditorHighlighter(project, original).apply { setText(target) }
+                val comment = BooleanArray(target.length)
+                val tokens = highlighter.createIterator(0)
+                while (!tokens.atEnd()) {
+                    if (commentToken(tokens.tokenType)) for (i in tokens.start until minOf(tokens.end, target.length)) comment[i] = true
+                    tokens.advance()
+                }
+                var start = 0
+                for ((number, line) in target.split('\n').withIndex()) {
+                    var any = false
+                    var all = true
+                    for (i in start until start + line.length) {
+                        if (target[i].isWhitespace()) continue
+                        any = true
+                        if (!comment[i]) {
+                            all = false
+                            break
+                        }
+                    }
+                    if (any && all) result += number
+                    start += line.length + 1
+                }
+            } catch (e: Exception) {
+                LOG.warn("Shadow Typing: comments of ${original.name} not found", e)
+            }
+            return result
+        }
+
+        /**
+         * [text] of a shadow copy brought in line with the options, and to as many lines as [target] has. With Fill In
+         * Imports on, the package and import lines are the original's, complete; with Fill In Comments on, so are the
+         * lines that hold only a comment, also those typed half way. With an option off, its lines that are complete
+         * are emptied again (they were typed for you, or might have been); lines typed half way are left alone.
+         */
+        fun withOptions(project: Project, original: VirtualFile, target: String, text: String): String {
+            val options = ShadowSettings.getInstance().state
+            val wanted = target.split('\n')
+            val lines = text.split('\n').toMutableList()
+            while (lines.size < wanted.size) lines += ""
+            val headerLines = breaks(header(target))
+            val comments = commentLines(project, original, target)
+            for (i in wanted.indices) {
+                if (wanted[i].isBlank()) continue
+                val import = i < headerLines
+                val comment = i in comments
+                if (!import && !comment) continue
+                if ((import && options.prefillImports) || (comment && options.prefillComments)) lines[i] = wanted[i]
+                else if (lines[i] == wanted[i]) lines[i] = ""
+            }
+            return lines.joinToString("\n")
+        }
 
         private val IMPORT_PREFIXES = listOf("package ", "import ", "@file:", "#include", "#import", "using ", "from ", "require ", "use ")
         private val COMMENT_PREFIXES = listOf("//", "/*", "*", "#", "<?php", "'use strict'", "\"use strict\"")

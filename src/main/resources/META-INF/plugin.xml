@@ -38,7 +38,7 @@
         <editorActionHandler action="EditorNextWordInDifferentHumpsMode" order="first" implementationClass="io.github.khorkovenko.shadowtyping.ShadowJumpToText"/>
         <projectViewNodeDecorator implementation="io.github.khorkovenko.shadowtyping.ShadowNodeDecorator"/>
         <postStartupActivity implementation="io.github.khorkovenko.shadowtyping.ShadowStartup"/>
-        <toolWindow id="Shadow Typing" anchor="right" secondary="false" icon="/icons/shadowTyping.svg"
+        <toolWindow id="Shadow Typing" anchor="right" secondary="false" canCloseContents="true" icon="/icons/shadowTyping.svg"
                     factoryClass="io.github.khorkovenko.shadowtyping.ShadowToolWindowFactory"/>
         <applicationConfigurable parentId="tools" id="io.github.khorkovenko.shadowtyping.settings"
                                  displayName="Shadow Typing"
@@ -87,12 +87,29 @@
             <action id="ShadowTyping.FillImports" class="io.github.khorkovenko.shadowtyping.FillImportsToggleAction"
                     text="Fill In Imports" description="Start new shadow copies with the package and import lines"
                     icon="AllIcons.ToolbarDecorator.Import"/>
+            <action id="ShadowTyping.FillComments" class="io.github.khorkovenko.shadowtyping.FillCommentsToggleAction"
+                    text="Fill In Comments" description="Start new shadow copies with the comment lines typed"
+                    icon="AllIcons.General.ReaderMode"/>
             <action id="ShadowTyping.OpenFolder" class="io.github.khorkovenko.shadowtyping.OpenShadowFolderAction"
                     text="Open Shadow Copies Folder" description="Show where this project's shadow copies are saved"
                     icon="AllIcons.Actions.MenuOpen"/>
             <separator/>
             <action id="ShadowTyping.TurnOff" class="io.github.khorkovenko.shadowtyping.TurnOffShadowTypingAction"
                     text="Turn Shadow Typing Off" description="Remove the marks and close the shadow tabs"/>
+        </group>
+        <!-- For shortcuts: one action for each pair of opposite ones -->
+        <action id="ShadowTyping.ToggleLines" class="io.github.khorkovenko.shadowtyping.ToggleShadowLinesAction"
+                text="Fill / Clear Lines" description="Complete the selected lines of the shadow copy, or empty them when they are complete"/>
+        <action id="ShadowTyping.ToggleRule" class="io.github.khorkovenko.shadowtyping.ToggleShadowRuleAction"
+                text="Exclude / Add to Shadow Typing" description="Leave the selected files out of Shadow Typing, or bring them back"/>
+        <!-- Right-click in a shadow copy: work on the selected lines -->
+        <group id="ShadowTyping.EditorMenu" class="io.github.khorkovenko.shadowtyping.ShadowEditorMenu" popup="true"
+               text="Shadow Typing" icon="/icons/shadowTyping.svg">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <action id="ShadowTyping.ClearLines" class="io.github.khorkovenko.shadowtyping.ClearShadowLinesAction"
+                    text="Clear Lines" description="Remove what is typed on the selected lines of the shadow copy"/>
+            <action id="ShadowTyping.FillLines" class="io.github.khorkovenko.shadowtyping.FillShadowLinesAction"
+                    text="Fill Lines" description="Complete the selected lines of the shadow copy with the original's text"/>
         </group>
     </actions>
 </idea-plugin>

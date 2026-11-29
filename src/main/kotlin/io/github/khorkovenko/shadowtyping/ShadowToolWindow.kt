@@ -164,6 +164,7 @@ private class ShadowToolWindowPanel(private val project: Project, private val to
             add(manager.getAction("ShadowTyping.DeleteAll"))
             add(manager.getAction("ShadowTyping.IgnoreTypes"))
             add(manager.getAction("ShadowTyping.FillImports"))
+            add(manager.getAction("ShadowTyping.FillComments"))
             add(manager.getAction("ShadowTyping.OpenFolder"))
             add(Separator.getInstance())
             add(manager.getAction("ShadowTyping.Settings"))

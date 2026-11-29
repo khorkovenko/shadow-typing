@@ -126,6 +126,24 @@ abstract class ShadowRuleAction(private val include: Boolean) : DumbAwareAction(
     }
 }
 
+/**
+ * "Exclude / Add to Shadow Typing", for one shortcut: selected files that take part are excluded; if none of them does,
+ * they are added.
+ */
+class ToggleShadowRuleAction : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabled = selection(e) != null
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val (shadow, files) = selection(e) ?: return
+        val on = files.filter { shadow.isOn(it) }
+        if (on.isNotEmpty()) shadow.exclude(on)
+        else shadow.include(files.filter { it.isDirectory || !it.fileType.isBinary })
+    }
+}
+
 class ExcludeFromShadowAction : ShadowRuleAction(include = false)
 class IncludeInShadowAction : ShadowRuleAction(include = true)
 
@@ -178,8 +196,8 @@ class FillImportsToggleAction : DumbAwareToggleAction() {
     override fun isSelected(e: AnActionEvent): Boolean = ShadowSettings.getInstance().state.prefillImports
     override fun setSelected(e: AnActionEvent, state: Boolean) {
         ShadowSettings.getInstance().state.prefillImports = state
-        // Turned on: open copies that are still empty get their imports right away
-        if (state) e.project?.let { ShadowFiles.fillImports(it) }
+        // Open copies get their import lines, or lose them, right away
+        e.project?.let { ShadowFiles.applyOptions(it) }
     }
 }
 
@@ -278,6 +296,7 @@ class ShadowNodeDecorator : ProjectViewNodeDecorator {
 class ShadowStartup : ProjectActivity {
     override suspend fun execute(project: Project) {
         ShadowProject.removeCopiesOfMissingProjects()
+        com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater { ShadowShortcutsPanel.joinPairShortcuts() }
         val shadow = ShadowProject.getInstance(project)
         shadow.rememberLocation()
         if (shadow.enabled) shadow.rescan()
@@ -297,10 +316,29 @@ class ShadowConfigurable : BoundConfigurable("Shadow Typing") {
                     "sees the copies. Copies of deleted files and of projects no longer on disk are removed automatically.")
         }
         row { checkBox("Start new shadow copies with the package and import lines").bindSelected({ data.prefillImports }, { data.prefillImports = it }) }
+        row { checkBox("Start new shadow copies with the comment lines").bindSelected({ data.prefillComments }, { data.prefillComments = it }) }
+        group("Shortcuts") {
+            row { cell(ShadowShortcutsPanel().also { shortcuts = it }).align(AlignX.FILL) }
+        }
+    }
+
+    private var shortcuts: ShadowShortcutsPanel? = null
+
+    override fun isModified(): Boolean = super.isModified() || shortcuts?.isModified() == true
+
+    override fun reset() {
+        super.reset()
+        shortcuts?.reset()
+    }
+
+    override fun disposeUIResources() {
+        super.disposeUIResources()
+        shortcuts = null
     }
 
     override fun apply() {
         super.apply()
+        shortcuts?.apply()
         // Another folder: the marks of every open project are read again
         ProjectManager.getInstance().openProjects.forEach { p -> ShadowProject.getInstance(p).takeIf { it.enabled }?.rescan() }
     }
@@ -338,5 +376,16 @@ class DeleteAllShadowCopiesAction : DumbAwareAction() {
             "Delete All Typed Text", "Delete All", "Cancel", Messages.getWarningIcon(),
         )
         if (answer == Messages.YES) ShadowProject.deleteAllCopies()
+    }
+}
+
+/** "Fill In Comments": new shadow copies start with their comment lines typed, as with the imports. */
+class FillCommentsToggleAction : DumbAwareToggleAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+    override fun isSelected(e: AnActionEvent): Boolean = ShadowSettings.getInstance().state.prefillComments
+    override fun setSelected(e: AnActionEvent, state: Boolean) {
+        ShadowSettings.getInstance().state.prefillComments = state
+        // Open copies get their comment lines, or lose them, right away
+        e.project?.let { ShadowFiles.applyOptions(it) }
     }
 }

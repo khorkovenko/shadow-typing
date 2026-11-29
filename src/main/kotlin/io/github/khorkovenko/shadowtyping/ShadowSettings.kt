@@ -20,6 +20,9 @@ class ShadowSettings : PersistentStateComponent<ShadowSettings.Data> {
         /** Type the package and import lines for you when a shadow copy is started. */
         @JvmField var prefillImports: Boolean = true
 
+        /** Type the comment lines for you too (lines that hold nothing but a comment). */
+        @JvmField var prefillComments: Boolean = false
+
     }
 
     private var data = Data()
