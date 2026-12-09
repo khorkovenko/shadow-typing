@@ -377,7 +377,7 @@ private class ShadowToolWindowPanel(private val project: Project, private val to
 private class FlatFilesPanel(private val project: Project, private val folder: VirtualFile) :
     SimpleToolWindowPanel(true, true), Disposable, UiDataProvider {
 
-    private class Item(val file: VirtualFile, val path: String, val status: ShadowProject.Status)
+    private class Item(val file: VirtualFile, val path: String, val status: ShadowProject.Status, val order: Int?)
 
     private val shadow = ShadowProject.getInstance(project)
     private val model = javax.swing.DefaultListModel<Item>()
@@ -393,6 +393,7 @@ private class FlatFilesPanel(private val project: Project, private val folder: V
             override fun customizeCellRenderer(list: javax.swing.JList<out Item>, value: Item?, index: Int, selected: Boolean, hasFocus: Boolean) {
                 value ?: return
                 icon = value.file.fileType.icon
+                value.order?.let { append("$it  ", SimpleTextAttributes.GRAYED_ATTRIBUTES) }
                 append(value.file.name)
                 if (value.status.done) append("  ✓", DONE) else append("  ✗", TODO)
                 append(" ${value.status.percent}%", SimpleTextAttributes.GRAYED_ATTRIBUTES)
@@ -446,8 +447,10 @@ private class FlatFilesPanel(private val project: Project, private val folder: V
         val items = shadow.statuses.mapNotNull { (url, status) ->
             if (!url.startsWith(prefix)) return@mapNotNull null
             val file = files.findFileByUrl(url) ?: return@mapNotNull null
-            Item(file, VfsUtilCore.getRelativePath(file, folder) ?: file.name, status)
-        }.sortedWith(compareBy<Item>({ it.status.done }, { -it.status.percent }, { it.path.lowercase() }))
+            Item(file, VfsUtilCore.getRelativePath(file, folder) ?: file.name, status, shadow.order(file))
+        }
+            // Files numbered with a "// file:N" comment first, in that order; the rest after them as before
+            .sortedWith(compareBy<Item>({ it.order == null }, { it.order ?: 0 }, { it.status.done }, { -it.status.percent }, { it.path.lowercase() }))
         model.clear()
         items.forEach(model::addElement)
         items.indexOfFirst { it.file == selected }.takeIf { it >= 0 }?.let { list.selectedIndex = it }

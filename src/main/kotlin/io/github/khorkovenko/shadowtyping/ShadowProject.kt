@@ -254,6 +254,24 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
         rescan()
     }
 
+    private val orders = ConcurrentHashMap<String, Pair<Long, Int?>>()
+
+    /**
+     * The place a file asks for in the flat list of a folder: the number of a comment like "// file:3" (or "# file:3",
+     * "-- file:3", ...) anywhere in it, or null without one. Read again only when the file has changed.
+     */
+    fun order(file: VirtualFile): Int? {
+        val stamp = FileDocumentManager.getInstance().getCachedDocument(file)?.modificationStamp ?: file.modificationStamp
+        orders[file.url]?.let { if (it.first == stamp) return it.second }
+        val number = try {
+            ORDER_COMMENT.find(targetText(file))?.groupValues?.get(1)?.toIntOrNull()
+        } catch (_: Exception) {
+            null
+        }
+        orders[file.url] = stamp to number
+        return number
+    }
+
     /** Called at every key typed in a shadow copy. */
     fun rememberPlace(file: VirtualFile, offset: Int) {
         data.lastFile = file.url
@@ -384,6 +402,9 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
                 if (!project.isDisposed) getInstance(project).forgetEverything()
             }
         }
+
+        /** A comment sign, then "file:" and a number. */
+        private val ORDER_COMMENT = Regex("""(?://|#|--|/\*|\*|<!--|;|%)\s*file\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
 
         fun removeCopiesOfMissingProjects() {
             val root = ShadowSettings.getInstance().storageRoot
