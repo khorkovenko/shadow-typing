@@ -131,11 +131,11 @@ object ShadowFiles {
     }
 
     /** Fill In Imports or Fill In Comments was switched: the open copies get, or lose, those lines right away. */
-    fun applyOptions(project: Project) {
+    fun applyOptions(project: Project, changedOnlySwitched: Boolean = false) {
         val shadow = ShadowProject.getInstance(project)
         for ((original, copy) in openCopies(project)) {
             val document = FileDocumentManager.getInstance().getDocument(copy) ?: continue
-            val text = ShadowSession.withOptions(project, original, shadow.targetText(original), document.text)
+            val text = ShadowSession.withOptions(project, original, shadow.targetText(original), document.text, changedOnlySwitched)
             if (text != document.text) WriteCommandAction.runWriteCommandAction(project, "Shadow Typing Options", null, { document.setText(text) })
         }
     }
@@ -823,20 +823,27 @@ class ShadowSession(
          * lines that hold only a comment, also those typed half way. With an option off, its lines that are complete
          * are emptied again (they were typed for you, or might have been); lines typed half way are left alone.
          */
-        fun withOptions(project: Project, original: VirtualFile, target: String, text: String): String {
+        fun withOptions(project: Project, original: VirtualFile, target: String, text: String, changedOnlySwitched: Boolean = false): String {
             val options = ShadowSettings.getInstance().state
             val wanted = target.split('\n')
             val lines = text.split('\n').toMutableList()
             while (lines.size < wanted.size) lines += ""
             val headerLines = breaks(header(target))
             val comments = commentLines(project, original, target)
+            // "Changed Files Only": the lines Git does not see as changed are typed for you (null: all lines changed)
+            val changedOnly = options.changedOnly
+            val changed = if (changedOnly || changedOnlySwitched) ShadowGit.changedLines(project, original, target) else null
             for (i in wanted.indices) {
                 if (wanted[i].isBlank()) continue
                 val import = i < headerLines
                 val comment = i in comments
-                if (!import && !comment) continue
-                if ((import && options.prefillImports) || (comment && options.prefillComments)) lines[i] = wanted[i]
-                else if (lines[i] == wanted[i]) lines[i] = ""
+                val unchanged = changed != null && i !in changed
+                when {
+                    (import && options.prefillImports) || (comment && options.prefillComments) -> lines[i] = wanted[i]
+                    unchanged && changedOnly -> lines[i] = wanted[i]
+                    // The option was just turned off: the unchanged lines it typed are emptied again
+                    (import || comment || (unchanged && changedOnlySwitched)) && lines[i] == wanted[i] -> lines[i] = ""
+                }
             }
             return lines.joinToString("\n")
         }

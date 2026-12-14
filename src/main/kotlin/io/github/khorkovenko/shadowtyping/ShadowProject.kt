@@ -72,6 +72,19 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
         listeners -= listener
     }
 
+    init {
+        // Commits, reverts and edits change which files count as changed
+        project.messageBus.connect(this).subscribe(com.intellij.openapi.vcs.changes.ChangeListListener.TOPIC,
+            object : com.intellij.openapi.vcs.changes.ChangeListListener {
+                override fun changeListUpdateDone() {
+                    if (ShadowGit.enabled) scheduleViewRefresh()
+                }
+            })
+    }
+
+    /** The lists of the tool window show again what they should (after "Changed Files Only" is switched). */
+    fun viewsChanged() = scheduleViewRefresh()
+
     override fun getState(): Data = data
     override fun loadState(state: Data) {
         data = state

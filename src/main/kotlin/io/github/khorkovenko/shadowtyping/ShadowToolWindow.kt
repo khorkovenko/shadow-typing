@@ -165,6 +165,7 @@ private class ShadowToolWindowPanel(private val project: Project, private val to
             add(manager.getAction("ShadowTyping.IgnoreTypes"))
             add(manager.getAction("ShadowTyping.FillImports"))
             add(manager.getAction("ShadowTyping.FillComments"))
+            add(manager.getAction("ShadowTyping.ChangedOnly"))
             add(manager.getAction("ShadowTyping.OpenFolder"))
             add(Separator.getInstance())
             add(manager.getAction("ShadowTyping.Settings"))
@@ -269,7 +270,9 @@ private class ShadowToolWindowPanel(private val project: Project, private val to
             return node!!
         }
 
+        val changedOnly = ShadowGit.enabled
         val entries = shadow.statuses.mapNotNull { (url, status) -> files.findFileByUrl(url)?.let { it to status } }
+            .filter { !changedOnly || ShadowGit.isChanged(project, it.first) }
         for ((file, status) in entries.sortedBy { it.first.path }) {
             // Grouped by the project's own folder, not by the source sets inside it (src/main, src/test)
             val contentRoot = shadow.topRoot(file) ?: continue
@@ -334,6 +337,13 @@ private class ShadowToolWindowPanel(private val project: Project, private val to
             summary.text = ""
             tree.emptyText.appendLine("Shadow Typing is off")
             tree.emptyText.appendLine("Turn it on", SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES) { shadow.enabled = true }
+            return
+        }
+        if (ShadowGit.enabled) {
+            val files = VirtualFileManager.getInstance()
+            val changed = shadow.statuses.filter { (url, _) -> files.findFileByUrl(url)?.let { ShadowGit.isChanged(project, it) } == true }.values
+            tree.emptyText.text = if (shadow.statuses.isEmpty()) "Scanning the project..." else "No changed files: nothing differs from the last commit"
+            summary.text = "${changed.count { it.done }} of ${changed.size} changed files retyped"
             return
         }
         tree.emptyText.text = "Scanning the project..."
@@ -443,10 +453,12 @@ private class FlatFilesPanel(private val project: Project, private val folder: V
     private fun reload() {
         val selected = list.selectedValue?.file
         val prefix = folder.url + "/"
+        val changedOnly = ShadowGit.enabled
         val files = VirtualFileManager.getInstance()
         val items = shadow.statuses.mapNotNull { (url, status) ->
             if (!url.startsWith(prefix)) return@mapNotNull null
             val file = files.findFileByUrl(url) ?: return@mapNotNull null
+            if (changedOnly && !ShadowGit.isChanged(project, file)) return@mapNotNull null
             Item(file, VfsUtilCore.getRelativePath(file, folder) ?: file.name, status, shadow.order(file))
         }
             // Files numbered with a "// file:N" comment first, in that order; the rest after them as before
@@ -454,8 +466,13 @@ private class FlatFilesPanel(private val project: Project, private val folder: V
         model.clear()
         items.forEach(model::addElement)
         items.indexOfFirst { it.file == selected }.takeIf { it >= 0 }?.let { list.selectedIndex = it }
-        summary.text = "${items.count { it.status.done }} of ${items.size} files retyped in ${folder.name}"
-        list.emptyText.text = if (shadow.enabled) "No files of this folder take part" else "Shadow Typing is off"
+        val what = if (changedOnly) "changed files" else "files"
+        summary.text = "${items.count { it.status.done }} of ${items.size} $what retyped in ${folder.name}"
+        list.emptyText.text = when {
+            !shadow.enabled -> "Shadow Typing is off"
+            changedOnly -> "No changed files in this folder"
+            else -> "No files of this folder take part"
+        }
     }
 
     private companion object {

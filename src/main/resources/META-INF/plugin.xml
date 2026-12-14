@@ -90,6 +90,10 @@
             <action id="ShadowTyping.FillComments" class="io.github.khorkovenko.shadowtyping.FillCommentsToggleAction"
                     text="Fill In Comments" description="Start new shadow copies with the comment lines typed"
                     icon="AllIcons.General.ReaderMode"/>
+            <action id="ShadowTyping.ChangedOnly" class="io.github.khorkovenko.shadowtyping.ChangedOnlyToggleAction"
+                    text="Changed Files Only (Git)"
+                    description="List only the files changed since the last commit, and type only their changed lines"
+                    icon="AllIcons.Vcs.Branch"/>
             <action id="ShadowTyping.OpenFolder" class="io.github.khorkovenko.shadowtyping.OpenShadowFolderAction"
                     text="Open Shadow Copies Folder" description="Show where this project's shadow copies are saved"
                     icon="AllIcons.Actions.MenuOpen"/>

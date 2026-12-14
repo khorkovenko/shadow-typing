@@ -23,6 +23,9 @@ class ShadowSettings : PersistentStateComponent<ShadowSettings.Data> {
         /** Type the comment lines for you too (lines that hold nothing but a comment). */
         @JvmField var prefillComments: Boolean = false
 
+        /** "Changed Files Only": list only files changed since the last commit and type only their changed lines. */
+        @JvmField var changedOnly: Boolean = false
+
     }
 
     private var data = Data()
