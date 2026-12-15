@@ -273,6 +273,11 @@ private class ShadowToolWindowPanel(private val project: Project, private val to
         val changedOnly = ShadowGit.enabled
         val entries = shadow.statuses.mapNotNull { (url, status) -> files.findFileByUrl(url)?.let { it to status } }
             .filter { !changedOnly || ShadowGit.isChanged(project, it.first) }
+        if (changedOnly) {
+            // Like the Commit window: just the changed files, no folders, with where they are in grey
+            for ((file, status) in entries.sortedBy { it.first.name.lowercase() }) root.add(DefaultMutableTreeNode(FileEntry(file, status)))
+            return
+        }
         for ((file, status) in entries.sortedBy { it.first.path }) {
             // Grouped by the project's own folder, not by the source sets inside it (src/main, src/test)
             val contentRoot = shadow.topRoot(file) ?: continue
@@ -371,6 +376,12 @@ private class ShadowToolWindowPanel(private val project: Project, private val to
                     } else {
                         append("  ✗", TODO)
                         append(" ${item.status?.percent ?: 0}%", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    }
+                    if (ShadowGit.enabled) {
+                        val top = shadow.topRoot(item.file)
+                        val path = top?.let { VfsUtilCore.getRelativePath(item.file.parent ?: item.file, it) }
+                        val where = if (path.isNullOrEmpty()) top?.name.orEmpty() else "${top.name}/$path"
+                        if (where.isNotEmpty()) append("   $where", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                     }
                 }
             }
