@@ -78,34 +78,38 @@ class ShadowJumpToText(private val original: EditorActionHandler) : EditorAction
     }
 }
 
-/**
- * Enter (and Start New Line) in a shadow copy: the new line starts at the indent of the original line, not at the
- * indent the IDE would guess.
- */
+/** Start New Line Before (Ctrl+Alt+Enter) in a shadow copy: up to the previous line, see [ShadowSession.toLine]. */
 class ShadowEnterIndent(private val original: EditorActionHandler) : EditorActionHandler() {
     override fun isEnabledForCaret(editor: Editor, caret: Caret, dataContext: DataContext?): Boolean =
         original.isEnabled(editor, caret, dataContext)
 
     override fun doExecute(editor: Editor, caret: Caret?, dataContext: DataContext?) {
+        if (ShadowSession.of(editor)?.toLine(-1) == true) return
         original.execute(editor, caret, dataContext)
-        ShadowSession.of(editor)?.matchIndent()
     }
 }
 
-/** Enter in a shadow copy: a plain line break, see [ShadowSession.plainEnter]. */
+/** Enter in a shadow copy: on to the next line, no line break, see [ShadowSession.toLine]. */
 open class ShadowPlainEnter(private val original: EditorActionHandler) : EditorActionHandler() {
-    protected open val fromLineEnd: Boolean = false
-
     override fun isEnabledForCaret(editor: Editor, caret: Caret, dataContext: DataContext?): Boolean =
         original.isEnabled(editor, caret, dataContext)
 
     override fun doExecute(editor: Editor, caret: Caret?, dataContext: DataContext?) {
-        if (ShadowSession.of(editor)?.plainEnter(fromLineEnd) == true) return
+        if (ShadowSession.of(editor)?.toLine(1) == true) return
         original.execute(editor, caret, dataContext)
     }
 }
 
-/** Start New Line in a shadow copy: a plain line break at the end of the line. */
-class ShadowPlainNewLine(original: EditorActionHandler) : ShadowPlainEnter(original) {
-    override val fromLineEnd: Boolean = true
+/** Start New Line (Shift+Enter) in a shadow copy: the same as Enter. */
+class ShadowPlainNewLine(original: EditorActionHandler) : ShadowPlainEnter(original)
+
+/** Backspace in a shadow copy: from the start of a line back to the end of the previous one, see [ShadowSession.backToPrevious]. */
+class ShadowBackspace(private val original: EditorActionHandler) : EditorActionHandler() {
+    override fun isEnabledForCaret(editor: Editor, caret: Caret, dataContext: DataContext?): Boolean =
+        original.isEnabled(editor, caret, dataContext)
+
+    override fun doExecute(editor: Editor, caret: Caret?, dataContext: DataContext?) {
+        if (ShadowSession.of(editor)?.backToPrevious() == true) return
+        original.execute(editor, caret, dataContext)
+    }
 }

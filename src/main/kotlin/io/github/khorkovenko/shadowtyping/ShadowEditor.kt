@@ -109,6 +109,23 @@ object ShadowFiles {
         }
     }
 
+    /**
+     * Gives [editor] of a shadow copy its session as soon as the IDE has put it in a tab. Tried again for a moment while
+     * the tab is not there yet; editors outside tabs (none expected) are left alone.
+     */
+    fun attachLater(project: Project, editor: Editor, tries: Int = 30) {
+        ApplicationManager.getApplication().invokeLater({
+            if (project.isDisposed || editor.isDisposed || ShadowSession.of(editor) != null) return@invokeLater
+            val copy = FileDocumentManager.getInstance().getFile(editor.document) ?: return@invokeLater
+            val original = originalOf(copy) ?: return@invokeLater
+            val textEditor = FileEditorManager.getInstance(project).allEditors.filterIsInstance<TextEditor>().firstOrNull { it.editor === editor }
+            when {
+                textEditor != null -> attach(project, original, copy, textEditor)
+                tries > 0 -> javax.swing.Timer(100) { attachLater(project, editor, tries - 1) }.apply { isRepeats = false }.start()
+            }
+        }, ModalityState.any())
+    }
+
     private fun attach(project: Project, original: VirtualFile, copy: VirtualFile, textEditor: TextEditor) {
         val editor = textEditor.editor
         if (ShadowSession.of(editor) != null) return
@@ -168,8 +185,13 @@ object ShadowFiles {
  */
 class ShadowFoldingOff : EditorFactoryListener {
     override fun editorCreated(event: EditorFactoryEvent) {
-        val file = FileDocumentManager.getInstance().getFile(event.editor.document)
-        if (ShadowFiles.originalOf(file) != null) event.editor.settings.isAutoCodeFoldingEnabled = false
+        val editor = event.editor
+        val file = FileDocumentManager.getInstance().getFile(editor.document)
+        if (ShadowFiles.originalOf(file) == null) return
+        editor.settings.isAutoCodeFoldingEnabled = false
+        // The IDE makes a new editor for the copy when its tab is dragged (to another place, another split or window):
+        // that one gets its shadow typing too, once it sits in its tab
+        editor.project?.let { ShadowFiles.attachLater(it, editor) }
     }
 }
 
@@ -219,6 +241,11 @@ class ShadowSession(
     private var restoring = false
 
     fun start() {
+        // The IDE keeps a line of room around the caret ("vertical scroll offset"), so typing on the top line in view
+        // scrolled it; and smooth scrolling made that a visible jump. Neither here
+        editor.settings.verticalScrollOffset = 0
+        editor.settings.verticalScrollJump = 0
+        editor.settings.isAnimatedScrolling = false
         editor.document.addDocumentListener(object : DocumentListener {
             override fun beforeDocumentChange(event: DocumentEvent) {
                 if (editor.isDisposed) return
@@ -334,61 +361,61 @@ class ShadowSession(
     }
 
     /**
-     * After Enter: the new line gets the indent of the original line it shadows, in place of the indent the IDE worked
-     * out from the half-typed code (which is often wrong, and would show as a mistake). Lines with text are left alone.
+     * Enter in a shadow copy moves the caret to the next line ([step] 1) or the previous one ([step] -1): no line break
+     * is made and no text moves, since every line stays the shadow of its own original line. On a line with nothing
+     * typed yet, the indent of the original is filled in and the caret goes to its first shadowed symbol; otherwise to
+     * the end of what is typed there.
      */
-    fun matchIndent() {
+    fun toLine(step: Int): Boolean {
         val carets = editor.caretModel
-        if (carets.caretCount != 1) return
         val document = editor.document
-        val line = document.getLineNumber(carets.offset)
-        if (line >= lines.size) return
+        if (carets.caretCount != 1) return false
+        val from = document.getLineNumber(carets.offset)
+        val line = from + step
+        editor.selectionModel.removeSelection()
+        // On the first or last line there is nowhere to go: the key does nothing
+        if (line < 0 || line >= document.lineCount) return true
+        if (step > 0) stroke(carets.offset, '\n')
         val start = document.getLineStartOffset(line)
         val end = document.getLineEndOffset(line)
-        val typed = document.charsSequence.subSequence(start, end)
-        if (!typed.isBlank()) return
-        val wanted = lines[line]
+        val typed = document.charsSequence.subSequence(start, end).toString()
+        val wanted = lines.getOrNull(line) ?: ""
         val indent = if (wanted.isBlank()) "" else wanted.takeWhile { it == ' ' || it == '\t' }
-        if (typed.toString() == indent) return
-        ApplicationManager.getApplication().runWriteAction {
-            document.replaceString(start, end, indent)
+        if (indent.startsWith(typed) && document.isWritable) {
+            if (typed != indent) ApplicationManager.getApplication().runWriteAction { document.replaceString(start, end, indent) }
             carets.moveToOffset(start + indent.length)
+        } else {
+            carets.moveToOffset(end)
         }
+        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+        return true
     }
 
     /**
-     * Enter in a shadow copy is a plain line break: nothing is generated (no comment stubs, no closing braces) and no
-     * indent is guessed. An empty new line starts at the indent of the original line it shadows; text after the caret
-     * moves down as it is. With [fromLineEnd] the break is made at the end of the line (Start New Line). False when
-     * it can't be done here, and the IDE's own Enter runs.
+     * Backspace with nothing but indent before the caret on its line: back to the end of the previous line, the way
+     * Enter came, so a mistake at the end of that line can be put right. The indent filled in for this line is taken
+     * out again if nothing else is typed there. No lines are joined: every line stays the shadow of its own line.
+     * False when there is text before the caret, and Backspace does its usual job.
      */
-    fun plainEnter(fromLineEnd: Boolean): Boolean {
+    fun backToPrevious(): Boolean {
         val carets = editor.caretModel
+        if (carets.caretCount != 1 || editor.selectionModel.hasSelection()) return false
         val document = editor.document
-        if (carets.caretCount != 1 || !document.isWritable) return false
-        ApplicationManager.getApplication().runWriteAction {
-            val selection = editor.selectionModel
-            if (selection.hasSelection() && !fromLineEnd) {
-                val start = selection.selectionStart
-                document.deleteString(start, selection.selectionEnd)
-                carets.moveToOffset(start)
-            }
-            selection.removeSelection()
-            val line = document.getLineNumber(carets.offset)
-            val end = document.getLineEndOffset(line)
-            val offset = if (fromLineEnd) end else carets.offset
-            if (document.charsSequence.subSequence(offset, end).isBlank()) {
-                val wanted = lines.getOrNull(line + 1) ?: ""
-                val indent = if (wanted.isBlank()) "" else wanted.takeWhile { it == ' ' || it == '\t' }
-                document.replaceString(offset, end, "\n" + indent)
-                carets.moveToOffset(offset + 1 + indent.length)
-            } else {
-                document.insertString(offset, "\n")
-                carets.moveToOffset(offset + 1)
-            }
-            stroke(offset, '\n')
-            editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+        val offset = carets.offset
+        val line = document.getLineNumber(offset)
+        if (line == 0) return false
+        val start = document.getLineStartOffset(line)
+        val end = document.getLineEndOffset(line)
+        val text = document.charsSequence
+        if (!text.subSequence(start, offset).isBlank()) return false
+        if (text.subSequence(offset, end).isBlank()) {
+            if (start != end && document.isWritable) ApplicationManager.getApplication().runWriteAction { document.deleteString(start, end) }
+        } else if (offset != start) {
+            // Inside the indent of a line that has text: Backspace takes out a space as usual
+            return false
         }
+        carets.moveToOffset(document.getLineEndOffset(line - 1))
+        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
         return true
     }
 
@@ -404,21 +431,42 @@ class ShadowSession(
         statsLabel.border = JBUI.Borders.empty(0, 10)
         statsLabel.toolTipText = "Speed (characters per minute, spaces and Enter included)  ·  accuracy  ·  typed / all characters"
         try {
-            val pane = (editor as? EditorEx)?.scrollPane as? JBScrollPane
-            val status = pane?.statusComponent
-            if (pane != null && status != null) {
-                val both = JPanel(BorderLayout()).apply { isOpaque = false }
-                pane.statusComponent = both
-                both.add(statsLabel, BorderLayout.WEST)
-                both.add(status, BorderLayout.CENTER)
-                pane.revalidate()
-                pane.repaint()
+            val manager = FileEditorManager.getInstance(project)
+            val fileEditor = manager.allEditors.firstOrNull { (it as? TextEditor)?.editor === editor }
+            if (fileEditor != null) {
+                // On a thin bar above the text: it takes its own room, so it never covers code
+                val bar = object : JPanel(BorderLayout()) {
+                    override fun getBackground() = if (editor.isDisposed) super.getBackground() else editor.colorsScheme.defaultBackground
+                }
+                bar.border = JBUI.Borders.compound(JBUI.Borders.customLineBottom(com.intellij.ui.JBColor.border()), JBUI.Borders.empty(2, 0))
+                bar.add(statsLabel, BorderLayout.EAST)
+                manager.addTopComponent(fileEditor, bar)
+                Disposer.register(this) {
+                    try {
+                        if (!project.isDisposed) manager.removeTopComponent(fileEditor, bar)
+                    } catch (_: Exception) {
+                        // The tab is gone already, and its bar with it
+                    }
+                }
+                // The IDE's "OFF" at the top right of the text (its highlighting level, always off here) would cover
+                // code too: not shown in shadow tabs
+                (editor as? EditorEx)?.scrollPane?.let { pane ->
+                    if (pane is JBScrollPane) {
+                        pane.statusComponent = null
+                        pane.revalidate()
+                        pane.repaint()
+                    }
+                }
             } else {
-                val manager = FileEditorManager.getInstance(project)
-                manager.allEditors.firstOrNull { (it as? TextEditor)?.editor === editor }?.let { fileEditor ->
-                    val bar = JPanel(BorderLayout()).apply { border = JBUI.Borders.empty(2, 0) }
-                    bar.add(statsLabel, BorderLayout.EAST)
-                    manager.addTopComponent(fileEditor, bar)
+                val pane = (editor as? EditorEx)?.scrollPane as? JBScrollPane
+                val status = pane?.statusComponent
+                if (pane != null) {
+                    val both = JPanel(BorderLayout()).apply { isOpaque = false }
+                    pane.statusComponent = both
+                    both.add(statsLabel, BorderLayout.WEST)
+                    status?.let { both.add(it, BorderLayout.CENTER) }
+                    pane.revalidate()
+                    pane.repaint()
                 }
             }
         } catch (e: Exception) {
@@ -443,10 +491,17 @@ class ShadowSession(
         }
     }
 
-    private var strokes = 0
-    private var rightStrokes = 0
-    private var activeMillis = 0L
-    private var lastStroke = 0L
+    /** The typing statistics of this copy: kept on the copy, so they go on when the tab is dragged or split. */
+    class Stats {
+        var strokes = 0
+        var rightStrokes = 0
+        var activeMillis = 0L
+        var lastStroke = 0L
+    }
+
+    private val counts: Stats = FileDocumentManager.getInstance().getFile(editor.document)?.let { copy ->
+        copy.getUserData(STATS) ?: Stats().also { copy.putUserData(STATS, it) }
+    } ?: Stats()
     private var rightTotal = 0 to 0
 
     /**
@@ -455,22 +510,22 @@ class ShadowSession(
      */
     fun stroke(offset: Int, c: Char) {
         val now = System.currentTimeMillis()
-        if (lastStroke != 0L) activeMillis += (now - lastStroke).coerceAtMost(MAX_PAUSE)
-        lastStroke = now
-        strokes++
+        if (counts.lastStroke != 0L) counts.activeMillis += (now - counts.lastStroke).coerceAtMost(MAX_PAUSE)
+        counts.lastStroke = now
+        counts.strokes++
         shadow.rememberPlace(original, editor.caretModel.offset)
         val document = editor.document
         if (offset < 0 || offset >= document.textLength) return
         val line = document.getLineNumber(offset)
         val column = offset - document.getLineStartOffset(line)
         val right = if (c == '\n') line + 1 < lines.size else line < lines.size && column < lines[line].length && lines[line][column] == c
-        if (right) rightStrokes++
+        if (right) counts.rightStrokes++
     }
 
     /** "312 cpm · 97% · 1240/5318": speed, accuracy, right characters of all there are to type. */
     fun stats(): String {
-        val speed = if (activeMillis < 2000) "–" else (strokes * 60000L / activeMillis).toString()
-        val accuracy = if (strokes == 0) "–" else (rightStrokes * 100 / strokes).toString() + "%"
+        val speed = if (counts.activeMillis < 2000) "–" else (counts.strokes * 60000L / counts.activeMillis).toString()
+        val accuracy = if (counts.strokes == 0) "–" else (counts.rightStrokes * 100 / counts.strokes).toString() + "%"
         return "$speed cpm  ·  $accuracy  ·  ${rightTotal.first}/${rightTotal.second}"
     }
 
@@ -797,6 +852,7 @@ class ShadowSession(
 
     companion object {
         val KEY = Key.create<ShadowSession>("ShadowTyping.session")
+        private val STATS = Key.create<Stats>("ShadowTyping.stats")
 
         private const val LAYER = HighlighterLayer.SELECTION - 1
 
