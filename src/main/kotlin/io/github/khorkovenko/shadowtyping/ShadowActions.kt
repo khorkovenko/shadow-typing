@@ -196,8 +196,8 @@ class FillImportsToggleAction : DumbAwareToggleAction() {
     override fun isSelected(e: AnActionEvent): Boolean = ShadowSettings.getInstance().state.prefillImports
     override fun setSelected(e: AnActionEvent, state: Boolean) {
         ShadowSettings.getInstance().state.prefillImports = state
-        // Open copies get their import lines, or lose them, right away
-        e.project?.let { ShadowFiles.applyOptions(it) }
+        // Open copies get their import lines, or lose them, right away (in every open project)
+        ShadowFiles.applyOptionsEverywhere()
     }
 }
 
@@ -339,6 +339,8 @@ class ShadowConfigurable : BoundConfigurable("Shadow Typing") {
     override fun apply() {
         super.apply()
         shortcuts?.apply()
+        // The fill options may have changed: open copies follow at once
+        ShadowFiles.applyOptionsEverywhere()
         // Another folder: the marks of every open project are read again
         ProjectManager.getInstance().openProjects.forEach { p -> ShadowProject.getInstance(p).takeIf { it.enabled }?.rescan() }
     }
@@ -385,7 +387,7 @@ class FillCommentsToggleAction : DumbAwareToggleAction() {
     override fun isSelected(e: AnActionEvent): Boolean = ShadowSettings.getInstance().state.prefillComments
     override fun setSelected(e: AnActionEvent, state: Boolean) {
         ShadowSettings.getInstance().state.prefillComments = state
-        // Open copies get their comment lines, or lose them, right away
-        e.project?.let { ShadowFiles.applyOptions(it) }
+        // Open copies get their comment lines, or lose them, right away (in every open project)
+        ShadowFiles.applyOptionsEverywhere()
     }
 }

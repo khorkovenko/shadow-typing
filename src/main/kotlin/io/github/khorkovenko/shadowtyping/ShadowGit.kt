@@ -81,6 +81,6 @@ class ChangedOnlyToggleAction : com.intellij.openapi.project.DumbAwareToggleActi
             ShadowProject.getInstance(project).viewsChanged()
         }
         // Open copies get their unchanged lines typed, or lose them, right away
-        e.project?.let { ShadowFiles.applyOptions(it, changedOnlySwitched = true) }
+        ShadowFiles.applyOptionsEverywhere(changedOnlySwitched = true)
     }
 }

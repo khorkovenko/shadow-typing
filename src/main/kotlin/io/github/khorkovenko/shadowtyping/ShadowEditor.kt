@@ -126,18 +126,33 @@ object ShadowFiles {
             if (original !in originals) continue
             val document = FileDocumentManager.getInstance().getDocument(copy) ?: continue
             val text = ShadowSession.withOptions(project, original, shadow.targetText(original), "")
-            WriteCommandAction.runWriteCommandAction(project, "Clear Shadow Copy", null, { document.setText(text) })
+            ShadowSession.replaceText(project, document, text, "Clear Shadow Copy")
         }
     }
 
     /** Fill In Imports or Fill In Comments was switched: the open copies get, or lose, those lines right away. */
     fun applyOptions(project: Project, changedOnlySwitched: Boolean = false) {
-        val shadow = ShadowProject.getInstance(project)
-        for ((original, copy) in openCopies(project)) {
-            val document = FileDocumentManager.getInstance().getDocument(copy) ?: continue
-            val text = ShadowSession.withOptions(project, original, shadow.targetText(original), document.text, changedOnlySwitched)
-            if (text != document.text) WriteCommandAction.runWriteCommandAction(project, "Shadow Typing Options", null, { document.setText(text) })
-        }
+        if (project.isDisposed) return
+        for ((original, copy) in openCopies(project)) syncOptions(project, original, copy, changedOnlySwitched)
+    }
+
+    /**
+     * An option was switched (on the toolbar, by a shortcut or in Settings): the open copies of every open project get,
+     * or lose, those lines right away. The options are the same for all projects, so all their tabs follow.
+     */
+    fun applyOptionsEverywhere(changedOnlySwitched: Boolean = false) {
+        ApplicationManager.getApplication().invokeLater({
+            for (project in com.intellij.openapi.project.ProjectManager.getInstance().openProjects) applyOptions(project, changedOnlySwitched)
+        }, ModalityState.nonModal())
+    }
+
+    /** One open copy gets the lines the options ask for. Only lines that differ are replaced; caret and view stay. */
+    fun syncOptions(project: Project, original: VirtualFile, copy: VirtualFile, changedOnlySwitched: Boolean = false) {
+        if (project.isDisposed || !original.isValid) return
+        val document = FileDocumentManager.getInstance().getDocument(copy) ?: return
+        val current = document.text
+        val text = ShadowSession.withOptions(project, original, ShadowProject.getInstance(project).targetText(original), current, changedOnlySwitched)
+        if (text != current) ShadowSession.replaceText(project, document, text, "Shadow Typing Options")
     }
 
     /** Closes every shadow tab (when Shadow Typing is turned off). */
@@ -192,9 +207,29 @@ class ShadowSession(
     private var changeEnd = 0
     private var fixing = false
 
+    /** Set while [replaceText] puts many lines in at once: marks and saving wait for the end. */
+    private var batching = false
+
+    /**
+     * Where the view was just before the last change, and until when it is held there. Typing never moves the view:
+     * only when the caret would leave the screen may it scroll, as far as needed.
+     */
+    private var heldY = -1
+    private var holdUntil = 0L
+    private var restoring = false
+
     fun start() {
         editor.document.addDocumentListener(object : DocumentListener {
+            override fun beforeDocumentChange(event: DocumentEvent) {
+                if (editor.isDisposed) return
+                val now = System.currentTimeMillis()
+                // A run of keys keeps the view where it was before the first of them
+                if (heldY < 0 || now > holdUntil) heldY = editor.scrollingModel.verticalScrollOffset
+                holdUntil = now + HOLD_MILLIS
+            }
+
             override fun documentChanged(event: DocumentEvent) {
+                if (batching) return
                 if (!fixing) {
                     changeEnd = event.offset + event.newLength
                     if (breaks(event.oldFragment) != breaks(event.newFragment)) linesChanged = true
@@ -207,6 +242,20 @@ class ShadowSession(
                 ApplicationManager.getApplication().invokeLater({ if (wanted == generation && !editor.isDisposed) refresh() }, ModalityState.any())
             }
         }, this)
+        editor.scrollingModel.addVisibleAreaListener({ event -> holdView(event.newRectangle) }, this)
+        // Scrolling by hand is never undone
+        (editor as? EditorEx)?.scrollPane?.let { pane ->
+            val release = java.awt.event.MouseWheelListener { heldY = -1 }
+            pane.addMouseWheelListener(release)
+            Disposer.register(this) { pane.removeMouseWheelListener(release) }
+            val press = object : java.awt.event.MouseAdapter() {
+                override fun mousePressed(e: java.awt.event.MouseEvent) {
+                    heldY = -1
+                }
+            }
+            pane.verticalScrollBar.addMouseListener(press)
+            Disposer.register(this) { pane.verticalScrollBar.removeMouseListener(press) }
+        }
         // Inside the command that changed the lines, so that one Undo takes back both
         ApplicationManager.getApplication().messageBus.connect(this).subscribe(CommandListener.TOPIC, object : CommandListener {
             override fun beforeCommandFinished(event: CommandEvent) = keepLines()
@@ -338,7 +387,7 @@ class ShadowSession(
                 carets.moveToOffset(offset + 1)
             }
             stroke(offset, '\n')
-            editor.scrollingModel.scrollToCaret(ScrollType.RELATIVE)
+            editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
         }
         return true
     }
@@ -449,6 +498,37 @@ class ShadowSession(
         WriteCommandAction.runWriteCommandAction(project, if (filling) "Fill Lines" else "Clear Lines", null, {
             document.replaceString(document.getLineStartOffset(first), document.getLineEndOffset(last), text)
         })
+    }
+
+    /**
+     * The view moved while typing: back to where it was, as long as the caret is still on screen there. Moves needed to
+     * keep the caret visible (Enter on the last line in view) are kept.
+     */
+    private fun holdView(area: java.awt.Rectangle) {
+        if (restoring || heldY < 0 || editor.isDisposed) return
+        if (System.currentTimeMillis() > holdUntil) {
+            heldY = -1
+            return
+        }
+        if (area.y == heldY) return
+        val caretY = editor.visualPositionToXY(editor.caretModel.visualPosition).y
+        if (caretY < heldY || caretY + editor.lineHeight > heldY + area.height) return
+        restoring = true
+        try {
+            val scrolling = editor.scrollingModel
+            scrolling.disableAnimation()
+            scrolling.scrollVertically(heldY)
+            scrolling.enableAnimation()
+        } finally {
+            restoring = false
+        }
+    }
+
+    /** After [replaceText]: marked and saved once for all the lines. */
+    private fun batchDone() {
+        if (editor.isDisposed) return
+        scheduleSave()
+        refresh()
     }
 
     private fun unfold() {
@@ -751,6 +831,38 @@ class ShadowSession(
         )
 
         fun of(editor: Editor?): ShadowSession? = editor?.getUserData(KEY)
+
+        /** How long after a change the view is held where it was. */
+        private const val HOLD_MILLIS = 600L
+
+        /**
+         * Puts [text] into the copy, replacing only the lines that differ (one Undo step), so the caret and the view
+         * stay where they are; open shadow tabs of the document mark and save once at the end.
+         */
+        fun replaceText(project: Project, document: com.intellij.openapi.editor.Document, text: String, command: String) {
+            val current = document.text
+            if (current == text || !document.isWritable) return
+            val sessions = com.intellij.openapi.editor.EditorFactory.getInstance().getEditors(document).mapNotNull { of(it) }
+            sessions.forEach { it.batching = true }
+            try {
+                WriteCommandAction.runWriteCommandAction(project, command, null, {
+                    val old = current.split('\n')
+                    val new = text.split('\n')
+                    if (old.size != new.size || old.size != document.lineCount.coerceAtLeast(1)) {
+                        document.setText(text)
+                    } else {
+                        for (i in old.indices.reversed()) {
+                            if (old[i] != new[i]) document.replaceString(document.getLineStartOffset(i), document.getLineEndOffset(i), new[i])
+                        }
+                    }
+                })
+            } finally {
+                sessions.forEach {
+                    it.batching = false
+                    it.batchDone()
+                }
+            }
+        }
 
         private fun write(path: Path, text: String) {
             try {

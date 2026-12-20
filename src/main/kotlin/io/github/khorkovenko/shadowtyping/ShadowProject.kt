@@ -80,6 +80,14 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
                     if (ShadowGit.enabled) scheduleViewRefresh()
                 }
             })
+        project.messageBus.connect(this).subscribe(com.intellij.openapi.fileEditor.FileEditorManagerListener.FILE_EDITOR_MANAGER,
+            object : com.intellij.openapi.fileEditor.FileEditorManagerListener {
+                override fun selectionChanged(event: com.intellij.openapi.fileEditor.FileEditorManagerEvent) {
+                    val copy = event.newFile ?: return
+                    val original = ShadowFiles.originalOf(copy) ?: return
+                    ApplicationManager.getApplication().invokeLater({ ShadowFiles.syncOptions(project, original, copy) }, ModalityState.nonModal())
+                }
+            })
     }
 
     /** The lists of the tool window show again what they should (after "Changed Files Only" is switched). */
