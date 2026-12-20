@@ -103,6 +103,12 @@
                     text="Turn Shadow Typing Off" description="Remove the marks and close the shadow tabs"/>
         </group>
         <!-- For shortcuts: one action for each pair of opposite ones -->
+        <action id="ShadowTyping.PreviousMistake" class="io.github.khorkovenko.shadowtyping.PreviousShadowMistakeAction"
+                text="Previous Mistake" description="Jump to the first mistake of the previous line that has one"
+                icon="AllIcons.Actions.PreviousOccurence"/>
+        <action id="ShadowTyping.NextMistake" class="io.github.khorkovenko.shadowtyping.NextShadowMistakeAction"
+                text="Next Mistake" description="Jump to the first mistake of the next line that has one"
+                icon="AllIcons.Actions.NextOccurence"/>
         <action id="ShadowTyping.ToggleLines" class="io.github.khorkovenko.shadowtyping.ToggleShadowLinesAction"
                 text="Fill / Clear Lines" description="Complete the selected lines of the shadow copy, or empty them when they are complete"/>
         <action id="ShadowTyping.ToggleRule" class="io.github.khorkovenko.shadowtyping.ToggleShadowRuleAction"

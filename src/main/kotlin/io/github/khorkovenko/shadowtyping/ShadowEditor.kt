@@ -419,6 +419,78 @@ class ShadowSession(
         return true
     }
 
+    // ---- mistakes: count and jumps, on the bar above the text --------------------------------------------------------
+
+    /** Where each line with mistakes has its first one, top to bottom: the places the arrows jump to. */
+    private var mistakeStops: List<Int> = emptyList()
+    private val mistakesLabel = JBLabel(NO_MISTAKES).apply {
+        border = JBUI.Borders.empty(0, 2)
+        toolTipText = "Lines with mistakes"
+    }
+    private var mistakesBar: com.intellij.openapi.actionSystem.ActionToolbar? = null
+
+    val mistakeCount: Int get() = mistakeStops.size
+
+    private fun updateMistakeStops(mistakes: List<com.intellij.openapi.util.TextRange>) {
+        val document = editor.document
+        val stops = ArrayList<Int>()
+        var lastLine = -1
+        for (range in mistakes.sortedBy { it.startOffset }) {
+            if (range.endOffset > document.textLength) continue
+            val line = document.getLineNumber(range.startOffset)
+            if (line != lastLine) {
+                stops += range.startOffset
+                lastLine = line
+            }
+        }
+        val changed = stops.size != mistakeStops.size
+        mistakeStops = stops
+        if (changed) {
+            mistakesLabel.text = if (stops.isEmpty()) NO_MISTAKES else stops.size.toString()
+            mistakesLabel.foreground = if (stops.isEmpty()) editor.colorsScheme.getColor(STATS_COLOR) ?: UIUtil.getContextHelpForeground() else MISTAKE_COUNT
+            mistakesBar?.updateActionsAsync()
+        }
+    }
+
+    /**
+     * From the caret to the first mistake of the next line that has one ([forward]), or of the previous one; round to
+     * the top or bottom at the end. False when there are no mistakes.
+     */
+    fun jumpToMistake(forward: Boolean): Boolean {
+        val stops = mistakeStops
+        if (stops.isEmpty() || editor.isDisposed) return false
+        val caret = editor.caretModel.offset
+        val target = if (forward) stops.firstOrNull { it > caret } ?: stops.first() else stops.lastOrNull { it < caret } ?: stops.last()
+        editor.selectionModel.removeSelection()
+        editor.caretModel.moveToOffset(target.coerceIn(0, editor.document.textLength))
+        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+        com.intellij.openapi.wm.IdeFocusManager.getInstance(project).requestFocus(editor.contentComponent, true)
+        return true
+    }
+
+    /** Up arrow, the count (a thick dot when there are none), down arrow. */
+    private fun mistakesToolbar(): javax.swing.JComponent {
+        val manager = com.intellij.openapi.actionSystem.ActionManager.getInstance()
+        val count = object : com.intellij.openapi.project.DumbAwareAction(), com.intellij.openapi.actionSystem.ex.CustomComponentAction {
+            override fun actionPerformed(e: com.intellij.openapi.actionSystem.AnActionEvent) {}
+            override fun getActionUpdateThread() = com.intellij.openapi.actionSystem.ActionUpdateThread.EDT
+            override fun createCustomComponent(presentation: com.intellij.openapi.actionSystem.Presentation, place: String) = mistakesLabel
+        }
+        val group = com.intellij.openapi.actionSystem.DefaultActionGroup().apply {
+            manager.getAction("ShadowTyping.PreviousMistake")?.let(::add)
+            add(count)
+            manager.getAction("ShadowTyping.NextMistake")?.let(::add)
+        }
+        val toolbar = manager.createActionToolbar(BAR_PLACE, group, true)
+        toolbar.targetComponent = editor.contentComponent
+        toolbar.setMinimumButtonSize(JBUI.size(20, 20))
+        toolbar.component.isOpaque = false
+        toolbar.component.border = JBUI.Borders.empty()
+        mistakesBar = toolbar
+        mistakesLabel.foreground = editor.colorsScheme.getColor(STATS_COLOR) ?: UIUtil.getContextHelpForeground()
+        return toolbar.component
+    }
+
     // ---- typing statistics, shown at the top right of the tab --------------------------------------------------------
 
     private val statsLabel = JBLabel()
@@ -439,7 +511,11 @@ class ShadowSession(
                     override fun getBackground() = if (editor.isDisposed) super.getBackground() else editor.colorsScheme.defaultBackground
                 }
                 bar.border = JBUI.Borders.compound(JBUI.Borders.customLineBottom(com.intellij.ui.JBColor.border()), JBUI.Borders.empty(2, 0))
-                bar.add(statsLabel, BorderLayout.EAST)
+                bar.add(JPanel(BorderLayout()).apply {
+                    isOpaque = false
+                    add(mistakesToolbar(), BorderLayout.WEST)
+                    add(statsLabel, BorderLayout.CENTER)
+                }, BorderLayout.EAST)
                 manager.addTopComponent(fileEditor, bar)
                 Disposer.register(this) {
                     try {
@@ -645,10 +721,12 @@ class ShadowSession(
 
     private fun plainColours() {
         val ex = editor as? EditorEx ?: return
-        val wanted = plain ?: EditorHighlighterFactory.getInstance()
-            .createEditorHighlighter(PlainTextFileType.INSTANCE, editor.colorsScheme, project).also { plain = it }
-        // The IDE sets its own again a moment after the tab opens, and when the colour scheme changes
-        if (ex.highlighter !== wanted) ex.highlighter = wanted
+        // The IDE sets its own again a moment after the tab opens, and when the colour scheme changes. Ours is put back
+        // as a new one each time: a highlighter can be given to an editor only once
+        if (plain != null && ex.highlighter === plain) return
+        val wanted = EditorHighlighterFactory.getInstance().createEditorHighlighter(PlainTextFileType.INSTANCE, editor.colorsScheme, project)
+        plain = wanted
+        ex.highlighter = wanted
     }
 
     private fun refresh() {
@@ -657,6 +735,7 @@ class ShadowSession(
         val text = document.charsSequence
         val compared = ShadowDiff.compare(text, target)
         val mistakes = compared.mistakes
+        updateMistakeStops(mistakes)
         val wanted = ArrayList<Triple<Int, Int, Int>>()
         for (range in mistakes) if (range.endOffset <= document.textLength) wanted += Triple(range.startOffset, range.endOffset, MISTAKE_MARK)
         // Green behind what is typed right, line by line: only behind the typed characters, never the rest of a line
@@ -853,6 +932,11 @@ class ShadowSession(
     companion object {
         val KEY = Key.create<ShadowSession>("ShadowTyping.session")
         private val STATS = Key.create<Stats>("ShadowTyping.stats")
+
+        /** The place of the arrows on the bar above the text. */
+        const val BAR_PLACE = "ShadowTyping.StatsBar"
+        private const val NO_MISTAKES = "●"
+        private val MISTAKE_COUNT = com.intellij.ui.JBColor(0xC0392B, 0xE06C6C)
 
         private const val LAYER = HighlighterLayer.SELECTION - 1
 

@@ -391,3 +391,23 @@ class FillCommentsToggleAction : DumbAwareToggleAction() {
         ShadowFiles.applyOptionsEverywhere()
     }
 }
+
+/**
+ * "Previous Mistake" / "Next Mistake": from the caret to the first mistake of the previous or next line that has one.
+ * The arrows on the bar above a shadow copy; they can have shortcuts too. Greyed out when there are no mistakes.
+ */
+abstract class ShadowMistakeAction(private val forward: Boolean) : DumbAwareAction() {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+    override fun update(e: AnActionEvent) {
+        val session = ShadowSession.of(e.getData(com.intellij.openapi.actionSystem.CommonDataKeys.EDITOR))
+        e.presentation.isVisible = session != null || e.place == ShadowSession.BAR_PLACE
+        e.presentation.isEnabled = (session?.mistakeCount ?: 0) > 0
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        ShadowSession.of(e.getData(com.intellij.openapi.actionSystem.CommonDataKeys.EDITOR))?.jumpToMistake(forward)
+    }
+}
+
+class PreviousShadowMistakeAction : ShadowMistakeAction(forward = false)
+class NextShadowMistakeAction : ShadowMistakeAction(forward = true)
