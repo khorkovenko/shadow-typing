@@ -394,14 +394,22 @@ class FillCommentsToggleAction : DumbAwareToggleAction() {
 
 /**
  * "Previous Mistake" / "Next Mistake": from the caret to the first mistake of the previous or next line that has one.
- * The arrows on the bar above a shadow copy; they can have shortcuts too. Greyed out when there are no mistakes.
+ * With no mistakes, to the first or the last place still to type. The arrows on the bar above a shadow copy; they can
+ * have shortcuts too. Greyed out only when everything is typed right.
  */
 abstract class ShadowMistakeAction(private val forward: Boolean) : DumbAwareAction() {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
     override fun update(e: AnActionEvent) {
         val session = ShadowSession.of(e.getData(com.intellij.openapi.actionSystem.CommonDataKeys.EDITOR))
         e.presentation.isVisible = session != null || e.place == ShadowSession.BAR_PLACE
-        e.presentation.isEnabled = (session?.mistakeCount ?: 0) > 0
+        val mistakes = (session?.mistakeCount ?: 0) > 0
+        e.presentation.isEnabled = session != null && (mistakes || !session.complete)
+        // With no mistakes the arrows go to the first and the last place still to type
+        e.presentation.text = when {
+            mistakes || session == null -> if (forward) "Next Mistake" else "Previous Mistake"
+            forward -> "Last Place Still to Type"
+            else -> "First Place Still to Type"
+        }
     }
 
     override fun actionPerformed(e: AnActionEvent) {

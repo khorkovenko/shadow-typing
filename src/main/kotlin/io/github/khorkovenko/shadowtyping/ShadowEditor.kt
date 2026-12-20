@@ -376,19 +376,29 @@ class ShadowSession(
         // On the first or last line there is nowhere to go: the key does nothing
         if (line < 0 || line >= document.lineCount) return true
         if (step > 0) stroke(carets.offset, '\n')
+        placeOnLine(line)
+        return true
+    }
+
+    /**
+     * The caret to where typing goes on [line]: on a line with nothing typed yet the indent of the original is filled in
+     * and the caret goes to its first shadowed symbol; otherwise to the end of what is typed there.
+     */
+    private fun placeOnLine(line: Int) {
+        val carets = editor.caretModel
+        val document = editor.document
         val start = document.getLineStartOffset(line)
         val end = document.getLineEndOffset(line)
         val typed = document.charsSequence.subSequence(start, end).toString()
         val wanted = lines.getOrNull(line) ?: ""
         val indent = if (wanted.isBlank()) "" else wanted.takeWhile { it == ' ' || it == '\t' }
         if (indent.startsWith(typed) && document.isWritable) {
-            if (typed != indent) ApplicationManager.getApplication().runWriteAction { document.replaceString(start, end, indent) }
+            if (typed != indent) WriteCommandAction.runWriteCommandAction(project, "Fill In Indent", null, { document.replaceString(start, end, indent) })
             carets.moveToOffset(start + indent.length)
         } else {
             carets.moveToOffset(end)
         }
         editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
-        return true
     }
 
     /**
@@ -431,6 +441,10 @@ class ShadowSession(
 
     val mistakeCount: Int get() = mistakeStops.size
 
+    /** Everything is typed, and typed right: the arrows have nowhere to go. */
+    var complete = false
+        private set
+
     private fun updateMistakeStops(mistakes: List<com.intellij.openapi.util.TextRange>) {
         val document = editor.document
         val stops = ArrayList<Int>()
@@ -458,7 +472,8 @@ class ShadowSession(
      */
     fun jumpToMistake(forward: Boolean): Boolean {
         val stops = mistakeStops
-        if (stops.isEmpty() || editor.isDisposed) return false
+        if (editor.isDisposed) return false
+        if (stops.isEmpty()) return jumpToUntyped(forward)
         val caret = editor.caretModel.offset
         val target = if (forward) stops.firstOrNull { it > caret } ?: stops.first() else stops.lastOrNull { it < caret } ?: stops.last()
         editor.selectionModel.removeSelection()
@@ -468,7 +483,26 @@ class ShadowSession(
         return true
     }
 
-    /** Up arrow, the count (a thick dot when there are none), down arrow. */
+    /**
+     * No mistakes: the caret to the first place still to type in the file, or with [forward] to the last one (on a line
+     * with nothing typed yet, its indent is filled in). False when everything is typed.
+     */
+    private fun jumpToUntyped(forward: Boolean): Boolean {
+        val document = editor.document
+        val text = document.charsSequence
+        val count = minOf(document.lineCount, lines.size)
+        fun unfinished(line: Int): Boolean {
+            if (lines[line].isBlank()) return false
+            return text.subSequence(document.getLineStartOffset(line), document.getLineEndOffset(line)).toString() != lines[line]
+        }
+        val line = (if (forward) (count - 1 downTo 0) else (0 until count)).firstOrNull(::unfinished) ?: return false
+        editor.selectionModel.removeSelection()
+        placeOnLine(line)
+        com.intellij.openapi.wm.IdeFocusManager.getInstance(project).requestFocus(editor.contentComponent, true)
+        return true
+    }
+
+    /** Up arrow, the number of lines with mistakes, down arrow. */
     private fun mistakesToolbar(): javax.swing.JComponent {
         val manager = com.intellij.openapi.actionSystem.ActionManager.getInstance()
         val count = object : com.intellij.openapi.project.DumbAwareAction(), com.intellij.openapi.actionSystem.ex.CustomComponentAction {
@@ -735,6 +769,10 @@ class ShadowSession(
         val text = document.charsSequence
         val compared = ShadowDiff.compare(text, target)
         val mistakes = compared.mistakes
+        if (complete != compared.done) {
+            complete = compared.done
+            mistakesBar?.updateActionsAsync()
+        }
         updateMistakeStops(mistakes)
         val wanted = ArrayList<Triple<Int, Int, Int>>()
         for (range in mistakes) if (range.endOffset <= document.textLength) wanted += Triple(range.startOffset, range.endOffset, MISTAKE_MARK)
@@ -935,7 +973,7 @@ class ShadowSession(
 
         /** The place of the arrows on the bar above the text. */
         const val BAR_PLACE = "ShadowTyping.StatsBar"
-        private const val NO_MISTAKES = "●"
+        private const val NO_MISTAKES = "0"
         private val MISTAKE_COUNT = com.intellij.ui.JBColor(0xC0392B, 0xE06C6C)
 
         private const val LAYER = HighlighterLayer.SELECTION - 1
