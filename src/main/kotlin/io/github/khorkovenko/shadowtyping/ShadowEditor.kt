@@ -398,7 +398,30 @@ class ShadowSession(
         } else {
             carets.moveToOffset(end)
         }
-        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+        revealLine(line)
+    }
+
+    /**
+     * Brings [line] into view in one move, as the top line right under the bar, when it is not fully in view already
+     * (the horizontal scroll bar lies over the last line); otherwise the view stays. The view is then held there for a
+     * moment, so nothing scrolls it a second time.
+     */
+    private fun revealLine(line: Int) {
+        val scrolling = editor.scrollingModel
+        val area = scrolling.visibleArea
+        val y = editor.logicalPositionToXY(com.intellij.openapi.editor.LogicalPosition(line, 0)).y
+        val scrollBar = (editor as? EditorEx)?.scrollPane?.horizontalScrollBar?.takeIf { it.isVisible }?.height ?: 0
+        if (y >= area.y && y + editor.lineHeight <= area.y + area.height - scrollBar) return
+        heldY = y
+        holdUntil = System.currentTimeMillis() + HOLD_MILLIS
+        restoring = true
+        try {
+            scrolling.disableAnimation()
+            scrolling.scrollVertically(y)
+            scrolling.enableAnimation()
+        } finally {
+            restoring = false
+        }
     }
 
     /**
@@ -477,8 +500,9 @@ class ShadowSession(
         val caret = editor.caretModel.offset
         val target = if (forward) stops.firstOrNull { it > caret } ?: stops.first() else stops.lastOrNull { it < caret } ?: stops.last()
         editor.selectionModel.removeSelection()
-        editor.caretModel.moveToOffset(target.coerceIn(0, editor.document.textLength))
-        editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+        val offset = target.coerceIn(0, editor.document.textLength)
+        editor.caretModel.moveToOffset(offset)
+        revealLine(editor.document.getLineNumber(offset))
         com.intellij.openapi.wm.IdeFocusManager.getInstance(project).requestFocus(editor.contentComponent, true)
         return true
     }
@@ -521,6 +545,25 @@ class ShadowSession(
         toolbar.component.isOpaque = false
         toolbar.component.border = JBUI.Borders.empty()
         mistakesBar = toolbar
+        // Right-click on the arrows: give them shortcuts
+        val popup = object : com.intellij.ui.PopupHandler() {
+            override fun invokePopup(comp: java.awt.Component, x: Int, y: Int) {
+                val menu = com.intellij.openapi.actionSystem.DefaultActionGroup()
+                for ((id, name) in listOf("ShadowTyping.PreviousMistake" to "Previous Mistake", "ShadowTyping.NextMistake" to "Next Mistake")) {
+                    val shortcut = com.intellij.openapi.keymap.KeymapUtil.getFirstKeyboardShortcutText(id)
+                    val text = "Assign Shortcut to $name..." + if (shortcut.isNotEmpty()) "  ($shortcut)" else ""
+                    menu.add(object : com.intellij.openapi.project.DumbAwareAction(text) {
+                        override fun actionPerformed(e: com.intellij.openapi.actionSystem.AnActionEvent) = ShadowShortcutsPanel.assignIn(project, id)
+                    })
+                }
+                manager.createActionPopupMenu(BAR_PLACE, menu).component.show(comp, x, y)
+            }
+        }
+        toolbar.component.addMouseListener(popup)
+        toolbar.component.components.forEach { it.addMouseListener(popup) }
+        toolbar.component.addContainerListener(object : java.awt.event.ContainerAdapter() {
+            override fun componentAdded(e: java.awt.event.ContainerEvent) = e.child.addMouseListener(popup)
+        })
         mistakesLabel.foreground = editor.colorsScheme.getColor(STATS_COLOR) ?: UIUtil.getContextHelpForeground()
         return toolbar.component
     }

@@ -123,6 +123,16 @@ class ShadowShortcutsPanel : JPanel(BorderLayout()) {
             }
         })
         add(JBScrollPane(table), BorderLayout.CENTER)
+        // Opened to set the shortcut of one action (right-click on the arrows above a shadow copy): that row, at once
+        preselect?.let { id ->
+            preselect = null
+            val row = ids.indexOf(id)
+            if (row >= 0) {
+                table.selectionModel.setSelectionInterval(row, row)
+                table.scrollRectToVisible(table.getCellRect(row, 0, true))
+                com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater({ if (table.isShowing) assign() }, com.intellij.openapi.application.ModalityState.any())
+            }
+        }
         add(JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), JBUI.scale(4))).apply {
             add(JButton("Set Shortcut...").apply { addActionListener { assign() } })
             add(JButton("Remove Shortcut").apply { addActionListener { remove() } })
@@ -217,6 +227,16 @@ class ShadowShortcutsPanel : JPanel(BorderLayout()) {
             "ShadowTyping.Exclude" to "ShadowTyping.ToggleRule",
             "ShadowTyping.Include" to "ShadowTyping.ToggleRule",
         )
+
+        /** The action whose shortcut is to be set when the settings page opens next. */
+        private var preselect: String? = null
+
+        /** Opens Settings | Tools | Shadow Typing with the shortcut of [actionId] ready to be pressed. */
+        fun assignIn(project: com.intellij.openapi.project.Project?, actionId: String) {
+            preselect = actionId
+            com.intellij.openapi.options.ShowSettingsUtil.getInstance().showSettingsDialog(project, ShadowConfigurable::class.java)
+            preselect = null
+        }
 
         private val NAMES = mapOf("ShadowTyping.Toggle" to "Turn Shadow Typing On / Off")
 
