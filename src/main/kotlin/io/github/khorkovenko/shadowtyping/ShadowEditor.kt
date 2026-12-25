@@ -745,6 +745,8 @@ class ShadowSession(
     }
 
     private fun scheduleSave() {
+        // The tab is closing: it saves everything itself then
+        if (saveAlarm.isDisposed) return
         val text = editor.document.text
         saveAlarm.cancelAllRequests()
         saveAlarm.addRequest({ write(path, text) }, 400)

@@ -13,6 +13,7 @@ import com.intellij.openapi.components.StoragePathMacros
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
@@ -98,7 +99,15 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
         data = state
     }
 
-    override fun dispose() {}
+    /** Set when the project is closed, or the plugin updated or turned off while the project stays open. */
+    @Volatile
+    private var disposed = false
+
+    override fun dispose() {
+        disposed = true
+    }
+
+    private val gone: Boolean get() = disposed || project.isDisposed
 
     var enabled: Boolean
         get() = data.enabled
@@ -341,6 +350,7 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
 
     /** Reads the state of every file of the project in the background, then redraws the Project view. */
     fun rescan() {
+        if (gone) return
         if (!data.enabled) {
             statuses.clear()
             scheduleViewRefresh()
@@ -354,37 +364,58 @@ class ShadowProject(private val project: Project) : PersistentStateComponent<Sha
                 }
                 try {
                     removeCopiesOfMissingFiles(roots)
+                } catch (e: ProcessCanceledException) {
+                    throw e
                 } catch (_: Exception) {
                 }
                 ReadAction.run<RuntimeException> {
                     ProjectFileIndex.getInstance(project).iterateContent { f ->
-                        indicator.checkCanceled()
+                        stopIfGone(indicator)
                         if (!f.isDirectory && eligible(f)) files += f
                         true
                     }
                 }
                 val found = HashMap<String, Status>()
                 files.forEachIndexed { i, f ->
-                    indicator.checkCanceled()
+                    stopIfGone(indicator)
                     indicator.fraction = i.toDouble() / files.size.coerceAtLeast(1)
                     indicator.text2 = f.name
                     try {
                         found[f.url] = computeStatus(f)
+                    } catch (e: ProcessCanceledException) {
+                        throw e
                     } catch (_: Exception) {
                         // An unreadable file just shows as not done
                     }
                 }
+                stopIfGone(indicator)
                 statuses.clear()
                 statuses.putAll(found)
                 scheduleViewRefresh()
             }
+
+            /** The scan ends quietly when it is cancelled, and when what it is for is no longer there. */
+            private fun stopIfGone(indicator: ProgressIndicator) {
+                indicator.checkCanceled()
+                if (gone) throw ProcessCanceledException()
+            }
         })
     }
 
+    /**
+     * Redraws the marks a moment later. Always arranged on the UI thread, where this service is also disposed: so the
+     * project can't be closed between the check and the request (an alarm that is disposed reports an error).
+     */
     private fun scheduleViewRefresh() {
+        val app = ApplicationManager.getApplication()
+        if (!app.isDispatchThread) {
+            app.invokeLater({ scheduleViewRefresh() }, ModalityState.nonModal()) { gone }
+            return
+        }
+        if (gone || refreshAlarm.isDisposed) return
         refreshAlarm.cancelAllRequests()
         refreshAlarm.addRequest({
-            if (!project.isDisposed) {
+            if (!gone) {
                 ProjectView.getInstance(project).refresh()
                 listeners.forEach { it() }
             }
